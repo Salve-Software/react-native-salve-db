@@ -60,14 +60,24 @@ public:
 private:
   std::shared_ptr<SQLiteConnection> _db;
 
+  // One row of PRAGMA table_info.
+  struct TableColumn {
+    std::string name;
+    std::string type; // as declared in the table's DDL, e.g. "INTEGER"
+    int pkOrder = 0;  // 1-based position in the primary key, 0 if not part of it
+  };
+
   void createTable(const SchemaDef& schema);
-  bool migrateTable(const SchemaDef& schema); // true if a column was added
+  // Throws if the table can't become `schema` through ADD COLUMN alone (primary key or column type changed).
+  void assertCompatible(const SchemaDef& schema, const std::vector<TableColumn>& existing) const;
+  bool migrateTable(const SchemaDef& schema, const std::vector<TableColumn>& existing); // true if a column was added
   void createIndexes(const SchemaDef& schema); // IF NOT EXISTS, safe to repeat
 
   int storedVersion(const std::string& schemaName);
   void setStoredVersion(const std::string& schemaName, int version);
 
   std::string sqliteType(const std::string& colType) const;
+  std::vector<TableColumn> tableColumns(const std::string& tableName);
   std::vector<std::string> existingColumns(const std::string& tableName);
   bool tableExists(const std::string& tableName);
 

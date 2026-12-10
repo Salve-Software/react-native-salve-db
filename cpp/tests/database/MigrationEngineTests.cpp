@@ -3,8 +3,10 @@
 #include "../../database/MigrationEngine.hpp"
 #include "../../database/SQLiteConnection.hpp"
 #include "../../platform/platform.hpp"
+#include <algorithm>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace margelo::nitro::salvedb;
@@ -301,6 +303,184 @@ TEST_CASE("a unique index that existing rows violate fails registration and roll
   REQUIRE(storedVersion(*conn, "widgets") == 1);
   auto rows = conn->execute("SELECT COUNT(*) FROM widgets", {});
   REQUIRE(std::get<double>(rows.rows[0][0]) == 2.0);
+}
+
+namespace {
+
+// Names of the primary key columns, in key order.
+std::vector<std::string> primaryKeyOf(SQLiteConnection& conn, const std::string& table) {
+  // PRAGMA table_info columns: cid, name, type, notnull, dflt_value, pk
+  auto result = conn.execute("PRAGMA table_info(\"" + table + "\")", {});
+  std::vector<std::pair<int, std::string>> keyed;
+  for (auto& row : result.rows) {
+    int order = static_cast<int>(std::get<double>(row[5]));
+    if (order > 0) keyed.emplace_back(order, std::get<std::string>(row[1]));
+  }
+  std::sort(keyed.begin(), keyed.end());
+  std::vector<std::string> names;
+  for (auto& [order, name] : keyed) names.push_back(name);
+  return names;
+}
+
+const char* kLinksKeyedOnId = R"({
+  "name": "links", "version": 1, "primaryKey": "Id",
+  "columns": { "Id": { "type": "integer" }, "A": { "type": "text" } }
+})";
+
+const char* kLinksKeyedOnKey = R"({
+  "name": "links", "version": 2, "primaryKey": "Key",
+  "columns": { "Key": { "type": "text" }, "Id": { "type": "integer" }, "A": { "type": "text" } }
+})";
+
+const char* kUpsertOnKey =
+  "INSERT INTO \"links\" (\"Key\", \"Id\", \"A\") VALUES (?, 1, ?) "
+  "ON CONFLICT(\"Key\") DO UPDATE SET \"A\" = excluded.\"A\"";
+
+} // namespace
+
+TEST_CASE("changing primaryKey on an existing table fails registration, naming the table and both keys", "[migration]") {
+  auto conn = std::make_shared<SQLiteConnection>(uniqueDbPath("pk_change"));
+  MigrationEngine engine(conn);
+
+  engine.registerSchema(MigrationEngine::parseSchemaJson(kLinksKeyedOnId));
+  conn->execute("INSERT INTO links (Id, A) VALUES (1, 'x')", {});
+
+  CHECK_THROWS_WITH(
+    engine.registerSchema(MigrationEngine::parseSchemaJson(kLinksKeyedOnKey)),
+    ContainsSubstring("table 'links'") && ContainsSubstring("primary key 'Id'") && ContainsSubstring("primaryKey 'Key'"));
+
+  // Nothing of the rejected version was applied, and the table still works as before.
+  REQUIRE(primaryKeyOf(*conn, "links") == std::vector<std::string>{"Id"});
+  REQUIRE(columnsOf(*conn, "links") == std::vector<std::string>{"Id", "A", "deletedAt"});
+  REQUIRE(storedVersion(*conn, "links") == 1);
+  auto row = conn->execute("SELECT A FROM links WHERE Id = 1", {});
+  REQUIRE(std::get<std::string>(row.rows[0][0]) == "x");
+  REQUIRE_NOTHROW(engine.registerSchema(MigrationEngine::parseSchemaJson(kLinksKeyedOnId)));
+}
+
+TEST_CASE("dropping the table before register() recreates it with the new primary key", "[migration]") {
+  auto conn = std::make_shared<SQLiteConnection>(uniqueDbPath("pk_change_recreate"));
+  MigrationEngine engine(conn);
+
+  engine.registerSchema(MigrationEngine::parseSchemaJson(kLinksKeyedOnId));
+  REQUIRE_THROWS(engine.registerSchema(MigrationEngine::parseSchemaJson(kLinksKeyedOnKey)));
+
+  // The way out the error message points to.
+  conn->exec("DROP TABLE links");
+  REQUIRE_NOTHROW(engine.registerSchema(MigrationEngine::parseSchemaJson(kLinksKeyedOnKey)));
+
+  REQUIRE(primaryKeyOf(*conn, "links") == std::vector<std::string>{"Key"});
+  REQUIRE(storedVersion(*conn, "links") == 2);
+
+  conn->execute(kUpsertOnKey, { std::string("2:1"), std::string("x") });
+  conn->execute(kUpsertOnKey, { std::string("2:1"), std::string("y") });
+  auto rows = conn->execute("SELECT A FROM links", {});
+  REQUIRE(rows.rows.size() == 1);
+  REQUIRE(std::get<std::string>(rows.rows[0][0]) == "y");
+}
+
+TEST_CASE("the primary key is checked even when the stored version is gone, as after reset()", "[migration]") {
+  auto conn = std::make_shared<SQLiteConnection>(uniqueDbPath("pk_change_after_reset"));
+  MigrationEngine engine(conn);
+
+  engine.registerSchema(MigrationEngine::parseSchemaJson(kLinksKeyedOnId));
+  // reset() empties _salve_schema_versions but keeps the tables.
+  conn->exec("DELETE FROM _salve_schema_versions");
+  REQUIRE(storedVersion(*conn, "links") == 0);
+
+  CHECK_THROWS_WITH(
+    engine.registerSchema(MigrationEngine::parseSchemaJson(kLinksKeyedOnKey)),
+    ContainsSubstring("primary key 'Id'") && ContainsSubstring("primaryKey 'Key'"));
+  REQUIRE(primaryKeyOf(*conn, "links") == std::vector<std::string>{"Id"});
+  REQUIRE(storedVersion(*conn, "links") == 0);
+}
+
+TEST_CASE("a table kept by reset() still gets the columns it is missing", "[migration]") {
+  auto conn = std::make_shared<SQLiteConnection>(uniqueDbPath("addcol_after_reset"));
+  MigrationEngine engine(conn);
+
+  engine.registerSchema(MigrationEngine::parseSchemaJson(kLinksKeyedOnId));
+  conn->exec("DELETE FROM _salve_schema_versions");
+
+  engine.registerSchema(MigrationEngine::parseSchemaJson(R"({
+    "name": "links", "version": 2, "primaryKey": "Id",
+    "columns": { "Id": { "type": "integer" }, "A": { "type": "text" }, "B": { "type": "text" } }
+  })"));
+
+  REQUIRE(columnsOf(*conn, "links") == std::vector<std::string>{"Id", "A", "deletedAt", "B"});
+  REQUIRE(storedVersion(*conn, "links") == 2);
+}
+
+TEST_CASE("registering over a table that has no primary key fails registration", "[migration]") {
+  auto conn = std::make_shared<SQLiteConnection>(uniqueDbPath("pk_missing"));
+  MigrationEngine engine(conn);
+  conn->exec("CREATE TABLE links (Id INTEGER, A TEXT)");
+
+  CHECK_THROWS_WITH(
+    engine.registerSchema(MigrationEngine::parseSchemaJson(kLinksKeyedOnId)),
+    ContainsSubstring("table 'links'") && ContainsSubstring("no primary key") && ContainsSubstring("primaryKey 'Id'"));
+}
+
+TEST_CASE("changing a column's type on an existing table fails registration, naming the column and both types", "[migration]") {
+  auto conn = std::make_shared<SQLiteConnection>(uniqueDbPath("type_change"));
+  MigrationEngine engine(conn);
+
+  engine.registerSchema(MigrationEngine::parseSchemaJson(kLinksKeyedOnId));
+  conn->execute("INSERT INTO links (Id, A) VALUES (1, 'x')", {});
+
+  CHECK_THROWS_WITH(
+    engine.registerSchema(MigrationEngine::parseSchemaJson(R"({
+      "name": "links", "version": 2, "primaryKey": "Id",
+      "columns": { "Id": { "type": "integer" }, "A": { "type": "integer" }, "B": { "type": "text" } }
+    })")),
+    ContainsSubstring("column 'A' of table 'links'") && ContainsSubstring("TEXT") && ContainsSubstring("type 'integer'"));
+
+  REQUIRE(columnsOf(*conn, "links") == std::vector<std::string>{"Id", "A", "deletedAt"}); // B was not added
+  REQUIRE(storedVersion(*conn, "links") == 1);
+  auto row = conn->execute("SELECT A FROM links WHERE Id = 1", {});
+  REQUIRE(std::get<std::string>(row.rows[0][0]) == "x");
+}
+
+TEST_CASE("column types that share a storage class can replace each other", "[migration]") {
+  auto conn = std::make_shared<SQLiteConnection>(uniqueDbPath("type_same_affinity"));
+  MigrationEngine engine(conn);
+
+  engine.registerSchema(MigrationEngine::parseSchemaJson(R"({
+    "name": "widgets", "version": 1, "primaryKey": "id",
+    "columns": { "id": { "type": "integer" }, "active": { "type": "integer" }, "seenAt": { "type": "integer" } }
+  })"));
+
+  // integer, boolean and datetime are all stored as INTEGER.
+  REQUIRE_NOTHROW(engine.registerSchema(MigrationEngine::parseSchemaJson(R"({
+    "name": "widgets", "version": 2, "primaryKey": "id",
+    "columns": { "id": { "type": "integer" }, "active": { "type": "boolean" }, "seenAt": { "type": "datetime" } }
+  })")));
+  REQUIRE(storedVersion(*conn, "widgets") == 2);
+}
+
+TEST_CASE("a table created outside the library is compared by type affinity, not by type name", "[migration]") {
+  auto conn = std::make_shared<SQLiteConnection>(uniqueDbPath("type_affinity_external"));
+  MigrationEngine engine(conn);
+  conn->exec("CREATE TABLE widgets (id BIGINT PRIMARY KEY, label VARCHAR(40), price DOUBLE, photo)");
+
+  REQUIRE_NOTHROW(engine.registerSchema(MigrationEngine::parseSchemaJson(R"({
+    "name": "widgets", "version": 1, "primaryKey": "id",
+    "columns": {
+      "id": { "type": "integer" }, "label": { "type": "text" },
+      "price": { "type": "real" }, "photo": { "type": "blob" }
+    }
+  })")));
+  REQUIRE(columnsOf(*conn, "widgets") == std::vector<std::string>{"id", "label", "price", "photo", "deletedAt"});
+
+  CHECK_THROWS_WITH(
+    engine.registerSchema(MigrationEngine::parseSchemaJson(R"({
+      "name": "widgets", "version": 2, "primaryKey": "id",
+      "columns": {
+        "id": { "type": "integer" }, "label": { "type": "text" },
+        "price": { "type": "text" }, "photo": { "type": "blob" }
+      }
+    })")),
+    ContainsSubstring("column 'price' of table 'widgets'") && ContainsSubstring("DOUBLE"));
 }
 
 TEST_CASE("removing a column from the schema leaves it orphaned with data intact", "[migration]") {
