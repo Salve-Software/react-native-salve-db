@@ -1,6 +1,7 @@
 import type {
   ICacheEntry,
   IGetOrCreateEntryProps,
+  IQueryCacheOptions,
   IRunQueryProps,
   ISubscribeToEntryProps,
 } from "./types";
@@ -30,6 +31,11 @@ import { shareRows } from "./library";
  * commits can't leave a stale entry behind, while a remount shortly after an
  * unmount still reuses the result.
  *
+ * Refreshes are throttled: the first change notification refreshes right
+ * away, and the ones that arrive within the following window are folded into
+ * a single refresh at its end. A burst of small transactions then costs each
+ * query one or two runs, not one per transaction.
+ *
  * `subscribeToTables` offers the same shared native subscription to callers
  * that don't fit the single-entry-per-key model (e.g. `useInfiniteQuery`,
  * which accumulates pages across multiple query calls).
@@ -38,13 +44,20 @@ export class QueryCache {
   private readonly _entries = new Map<string, ICacheEntry<unknown>>();
   private readonly _gcTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly _tableListeners = new Map<object, { tables: string[], listener: () => void }>();
+  private readonly _pendingTables = new Set<string>();
+  private readonly _gcDelayMs: number;
+  private readonly _getThrottleMs: () => number;
+  private _throttleTimer: ReturnType<typeof setTimeout> | null = null;
   private _nativeSubscriptionId: number | null = null;
 
   constructor(
     private readonly _subscribeToChanges: (callback: (tables: string[]) => void) => number,
     private readonly _unsubscribeFromChanges: (id: number) => void,
-    private readonly _gcDelayMs: number = ENTRY_GC_DELAY_MS,
-  ) { }
+    options: IQueryCacheOptions = {},
+  ) {
+    this._gcDelayMs = options.gcDelayMs ?? ENTRY_GC_DELAY_MS;
+    this._getThrottleMs = options.getThrottleMs ?? (() => 0);
+  }
 
   /** Establishes the single native subscription. Safe to call more than once. */
   subscribeNative(): void {
@@ -60,6 +73,11 @@ export class QueryCache {
     }
     this._gcTimers.forEach((timer) => clearTimeout(timer));
     this._gcTimers.clear();
+    if (this._throttleTimer !== null) {
+      clearTimeout(this._throttleTimer);
+      this._throttleTimer = null;
+    }
+    this._pendingTables.clear();
     this._entries.clear();
     this._tableListeners.clear();
   }
@@ -127,7 +145,32 @@ export class QueryCache {
   }
 
   private _onTablesChanged(tables: string[]): void {
-    const changed = new Set(tables);
+    tables.forEach((table) => this._pendingTables.add(table));
+
+    // A refresh ran less than a window ago; the timer it left behind picks these tables up.
+    if (this._throttleTimer !== null) return;
+    this._refreshPending();
+  }
+
+  private _refreshPending(): void {
+    const changed = new Set(this._pendingTables);
+    this._pendingTables.clear();
+
+    const throttleMs = this._getThrottleMs();
+    if (throttleMs > 0) {
+      // Armed before refreshing, so the window is measured from the start of the work, not from its end.
+      const timer = setTimeout(() => {
+        this._throttleTimer = null;
+        if (this._pendingTables.size > 0) this._refreshPending();
+      }, throttleMs);
+      unrefTimer(timer);
+      this._throttleTimer = timer;
+    }
+
+    this._refresh(changed);
+  }
+
+  private _refresh(changed: Set<string>): void {
     for (const [key, entry] of this._entries) {
       if (!entry.tables.some((table) => changed.has(table))) continue;
       if (entry.listeners.size === 0) {
@@ -161,8 +204,7 @@ export class QueryCache {
       this._gcTimers.delete(key);
       if (this._entries.get(key)?.listeners.size === 0) this._entries.delete(key);
     }, this._gcDelayMs);
-    // Node only (e.g. an app's Jest run): a pending eviction must not keep the process alive.
-    (timer as { unref?: () => void }).unref?.();
+    unrefTimer(timer);
     this._gcTimers.set(key, timer);
   }
 
@@ -192,4 +234,9 @@ export class QueryCache {
       return { data: previousData, error, tables, queryFn, rowKey, listeners };
     }
   }
+}
+
+/** Node only (e.g. an app's Jest run): a pending timer of the cache must not keep the process alive. */
+function unrefTimer(timer: ReturnType<typeof setTimeout>): void {
+  (timer as { unref?: () => void }).unref?.();
 }

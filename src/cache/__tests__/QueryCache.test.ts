@@ -1,14 +1,14 @@
 import { QueryCache } from '../QueryCache.class';
 import { ENTRY_GC_DELAY_MS } from '../constants';
 
-function makeCache() {
+function makeCache(options?: ConstructorParameters<typeof QueryCache>[2]) {
   let capturedListener: ((tables: string[]) => void) | null = null;
   const unsubscribe = jest.fn();
   const subscribe = jest.fn((listener: (tables: string[]) => void) => {
     capturedListener = listener;
     return 42;
   });
-  const cache = new QueryCache(subscribe, unsubscribe);
+  const cache = new QueryCache(subscribe, unsubscribe, options);
   return {
     cache,
     subscribe,
@@ -259,6 +259,159 @@ describe('QueryCache — a re-run only counts when the result changed', () => {
     expect(listener).toHaveBeenCalledTimes(2);
     expect(cache.getSnapshot('users')?.error).toBeNull();
     expect(cache.getSnapshot('users')?.data).toBe(rows);
+  });
+});
+
+describe('QueryCache — throttled refreshes', () => {
+  const THROTTLE_MS = 16;
+
+  /** A subscribed `users` query on a throttled cache, counting its runs. */
+  function watchThrottled(getThrottleMs: () => number = () => THROTTLE_MS) {
+    const { cache, fireNativeChange } = makeCache({ getThrottleMs });
+    cache.subscribeNative();
+
+    let rowCount = 0;
+    const queryFn = jest.fn(() => Array.from({ length: rowCount }, (_, id) => ({ id })));
+    const listener = jest.fn();
+    cache.subscribeToEntry({ key: 'users', tables: ['users'], queryFn, listener });
+    queryFn.mockClear(); // the initial read is not a refresh
+
+    /** One committed transaction that adds a row and notifies. */
+    const commitInsert = () => {
+      rowCount++;
+      fireNativeChange(['users']);
+    };
+
+    return { cache, fireNativeChange, queryFn, listener, commitInsert };
+  }
+
+  test('the first change refreshes right away', () => {
+    const { cache, queryFn, listener, commitInsert } = watchThrottled();
+
+    commitInsert();
+
+    expect(queryFn).toHaveBeenCalledTimes(1);
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(cache.getSnapshot('users')?.data).toEqual([{ id: 0 }]);
+  });
+
+  test('50 transactions in a row run the query twice, not 50 times, and end on the complete result', () => {
+    const { cache, queryFn, listener, commitInsert } = watchThrottled();
+
+    for (let i = 0; i < 50; i++) commitInsert();
+
+    expect(queryFn).toHaveBeenCalledTimes(1); // only the leading refresh so far
+    expect(cache.getSnapshot('users')?.data).toHaveLength(1);
+
+    jest.advanceTimersByTime(THROTTLE_MS);
+
+    expect(queryFn).toHaveBeenCalledTimes(2);
+    expect(listener).toHaveBeenCalledTimes(2);
+    expect(cache.getSnapshot('users')?.data).toHaveLength(50);
+  });
+
+  test('a burst that outlasts one window costs one refresh per window', () => {
+    const { queryFn, commitInsert } = watchThrottled();
+
+    // One commit every 4 ms for 10 windows.
+    for (let elapsed = 0; elapsed < THROTTLE_MS * 10; elapsed += 4) {
+      commitInsert();
+      jest.advanceTimersByTime(4);
+    }
+    jest.advanceTimersByTime(THROTTLE_MS);
+
+    expect(queryFn.mock.calls.length).toBeGreaterThanOrEqual(10);
+    expect(queryFn.mock.calls.length).toBeLessThanOrEqual(11);
+  });
+
+  test('a window that ends with nothing pending runs nothing, and the next change is immediate again', () => {
+    const { queryFn, commitInsert } = watchThrottled();
+
+    commitInsert();
+    jest.advanceTimersByTime(THROTTLE_MS * 3);
+    expect(queryFn).toHaveBeenCalledTimes(1);
+    expect(jest.getTimerCount()).toBe(0);
+
+    commitInsert();
+    expect(queryFn).toHaveBeenCalledTimes(2);
+  });
+
+  test('the deferred refresh covers every table touched during the window', () => {
+    const { cache, fireNativeChange } = makeCache({ getThrottleMs: () => THROTTLE_MS });
+    cache.subscribeNative();
+
+    const queries = { users: jest.fn(() => [{ id: 1 }]), posts: jest.fn(() => [{ id: 1 }]), tags: jest.fn(() => [{ id: 1 }]) };
+    for (const [table, queryFn] of Object.entries(queries)) {
+      cache.subscribeToEntry({ key: table, tables: [table], queryFn, listener: jest.fn() });
+      queryFn.mockClear();
+    }
+
+    fireNativeChange(['users']); // leading: only users
+    fireNativeChange(['posts']);
+    fireNativeChange(['users', 'posts']);
+
+    expect(queries.users).toHaveBeenCalledTimes(1);
+    expect(queries.posts).not.toHaveBeenCalled();
+
+    jest.advanceTimersByTime(THROTTLE_MS);
+
+    expect(queries.users).toHaveBeenCalledTimes(2);
+    expect(queries.posts).toHaveBeenCalledTimes(1);
+    expect(queries.tags).not.toHaveBeenCalled(); // never touched
+  });
+
+  test('raw table listeners are throttled the same way', () => {
+    const { cache, fireNativeChange } = makeCache({ getThrottleMs: () => THROTTLE_MS });
+    cache.subscribeNative();
+    const listener = jest.fn();
+    cache.subscribeToTables(['users'], listener);
+
+    for (let i = 0; i < 20; i++) fireNativeChange(['users']);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    jest.advanceTimersByTime(THROTTLE_MS);
+    expect(listener).toHaveBeenCalledTimes(2);
+  });
+
+  test('a throttle of 0 refreshes on every change', () => {
+    const { queryFn, commitInsert } = watchThrottled(() => 0);
+
+    for (let i = 0; i < 5; i++) commitInsert();
+
+    expect(queryFn).toHaveBeenCalledTimes(5);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  test('the window is read on every refresh, so it can change while the cache is in use', () => {
+    let throttleMs = 0;
+    const { queryFn, commitInsert } = watchThrottled(() => throttleMs);
+
+    commitInsert();
+    commitInsert();
+    expect(queryFn).toHaveBeenCalledTimes(2);
+
+    throttleMs = 100;
+    commitInsert(); // leading refresh, opens a 100 ms window
+    commitInsert();
+    expect(queryFn).toHaveBeenCalledTimes(3);
+
+    jest.advanceTimersByTime(99);
+    expect(queryFn).toHaveBeenCalledTimes(3);
+    jest.advanceTimersByTime(1);
+    expect(queryFn).toHaveBeenCalledTimes(4);
+  });
+
+  test('unsubscribeNative() drops the deferred refresh', () => {
+    const { cache, queryFn, commitInsert } = watchThrottled();
+
+    commitInsert();
+    commitInsert();
+    cache.unsubscribeNative();
+
+    jest.advanceTimersByTime(THROTTLE_MS * 2);
+
+    expect(queryFn).toHaveBeenCalledTimes(1);
+    expect(jest.getTimerCount()).toBe(0);
   });
 });
 

@@ -415,6 +415,37 @@ describe('useQuery — renders only when its own result changed', () => {
   });
 });
 
+describe('useQuery — a burst of transactions', () => {
+  it('50 transactions in a tight loop end on the complete result', async () => {
+    const schema = {
+      name: uniqueName('hook_burst'),
+      version: 1,
+      primaryKey: 'id',
+      columns: { id: { type: 'integer' } },
+    } satisfies AnySchema;
+    const config = { name: uniqueName('e2e_burst_query') };
+
+    let latest: UseQueryResultOf<typeof schema> | undefined;
+
+    await render(
+      <SalveDbProvider config={config} schemas={[schema]}>
+        <QueryProbe schema={schema} onResult={(result) => { latest = result; }} />
+      </SalveDbProvider>
+    );
+
+    await waitFor(() => expect(latest?.data).toEqual([]));
+
+    // Refreshes are throttled, so the last transactions are only seen by the deferred refresh.
+    for (let id = 1; id <= 50; id++) {
+      Database.transaction((tx) => { tx.insert(schema).values({ id }).execute(); });
+    }
+
+    await waitFor(() => expect(latest?.data).toHaveLength(50));
+    expect(latest?.data?.[0]).toEqual(row(1));
+    expect(latest?.data?.[49]).toEqual(row(50));
+  });
+});
+
 function UnindexedWhereProbe<TSchema extends AnySchema>({ schema, onResult }: {
   schema: TSchema;
   onResult: (result: UseQueryResultOf<TSchema>) => void;
