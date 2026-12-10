@@ -92,6 +92,36 @@ describe('SelectQueryBuilder — SQL generation', () => {
   });
 });
 
+describe('SelectQueryBuilder — toSQL', () => {
+  test('compiles the same SQL and parameters execute() sends, without touching the bridge', () => {
+    const bridge = makeBridge();
+    const query = new SelectQueryBuilder(schema, bridge)
+      .where(and(eq('age', 30), gt('name', 'M')))
+      .orderBy('name', 'desc')
+      .limit(20)
+      .offset(40);
+
+    const compiled = query.toSQL();
+
+    expect(bridge.execute).not.toHaveBeenCalled();
+    expect(compiled).toEqual({
+      sql: 'SELECT * FROM "users" WHERE "deletedAt" IS NULL AND ("age" = ? AND "name" > ?) ORDER BY "name" DESC LIMIT 20 OFFSET 40',
+      params: [30, 'M'],
+    });
+
+    query.execute();
+    expect(executedWith(bridge)).toEqual([compiled.sql, compiled.params]);
+  });
+
+  test('applies the same guardrails as execute()', () => {
+    const bridge = makeBridge();
+
+    expect(() => new SelectQueryBuilder(schema, bridge).where(eq('active', true)).toSQL()).toThrow(/index/i);
+    expect(() => new SelectQueryBuilder(schema, bridge).limit(MAX_SYNC_PAGE_SIZE + 1).toSQL()).toThrow(/MAX_SYNC_PAGE_SIZE/);
+    expect(bridge.execute).not.toHaveBeenCalled();
+  });
+});
+
 describe('SelectQueryBuilder — sync execution guardrails', () => {
   test('defaults to MAX_SYNC_PAGE_SIZE when limit() was never called', () => {
     const bridge = makeBridge();

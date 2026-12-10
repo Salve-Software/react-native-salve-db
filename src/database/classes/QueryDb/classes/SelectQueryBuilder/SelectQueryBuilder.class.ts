@@ -3,7 +3,7 @@ import type { ConditionNode } from '../../../../../types/query/ConditionNode';
 import type { SalveDatabase } from '../../../../../specs/SalveDatabase.nitro';
 import type { SqlValue } from '../../../../../specs/types';
 import type { AnySchema } from '../../../../../types';
-import type { ISelectQueryBuilder } from '../../types';
+import type { ICompiledQuery, ISelectQueryBuilder } from '../../types';
 import type { InferSelectModel } from './types';
 import { assertIndexedColumns, collectConditionColumns, compileCondition, withReservedColumns } from '../../library';
 import { MAX_SYNC_PAGE_SIZE } from '../../constants';
@@ -43,7 +43,7 @@ export class SelectQueryBuilder<TSchema extends AnySchema>
     return this;
   }
 
-  execute(): InferSelectModel<TSchema>[] {
+  toSQL(): ICompiledQuery {
     const limit = this._limit === undefined ? MAX_SYNC_PAGE_SIZE : this._limit;
     if (!Number.isInteger(limit) || limit < 0) {
       throw new Error(`execute() limit (${limit}) must be a non-negative integer.`);
@@ -73,6 +73,11 @@ export class SelectQueryBuilder<TSchema extends AnySchema>
       sql += ` OFFSET ${this._offset}`;
     }
 
+    return { sql, params };
+  }
+
+  execute(): InferSelectModel<TSchema>[] {
+    const { sql, params } = this.toSQL();
     const result = this._bridge.execute(sql, params);
     const schema = withReservedColumns(this._schema);
 
