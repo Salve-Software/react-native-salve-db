@@ -4,6 +4,7 @@ import type {
   IRunQueryProps,
   ISubscribeToEntryProps,
 } from "./types";
+import { ENTRY_GC_DELAY_MS } from "./constants";
 
 /**
  * Module-level singleton backing `useQuery`. Caches the last result per query
@@ -17,18 +18,26 @@ import type {
  * `getSnapshot()` results with `Object.is`, so mutating a cached entry in
  * place would never be seen as a change and the UI would silently go stale.
  *
+ * An entry is only kept fresh while it has listeners. Without any, it is
+ * dropped by the first write to one of its tables, or after
+ * `ENTRY_GC_DELAY_MS`, whichever comes first — so a render that never
+ * commits can't leave a stale entry behind, while a remount shortly after an
+ * unmount still reuses the result.
+ *
  * `subscribeToTables` offers the same shared native subscription to callers
  * that don't fit the single-entry-per-key model (e.g. `useInfiniteQuery`,
  * which accumulates pages across multiple query calls).
  */
 export class QueryCache {
   private readonly _entries = new Map<string, ICacheEntry<unknown>>();
+  private readonly _gcTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly _tableListeners = new Map<object, { tables: string[], listener: () => void }>();
   private _nativeSubscriptionId: number | null = null;
 
   constructor(
     private readonly _subscribeToChanges: (callback: (tables: string[]) => void) => number,
     private readonly _unsubscribeFromChanges: (id: number) => void,
+    private readonly _gcDelayMs: number = ENTRY_GC_DELAY_MS,
   ) { }
 
   /** Establishes the single native subscription. Safe to call more than once. */
@@ -43,6 +52,8 @@ export class QueryCache {
       this._unsubscribeFromChanges(this._nativeSubscriptionId);
       this._nativeSubscriptionId = null;
     }
+    this._gcTimers.forEach((timer) => clearTimeout(timer));
+    this._gcTimers.clear();
     this._entries.clear();
     this._tableListeners.clear();
   }
@@ -73,24 +84,30 @@ export class QueryCache {
 
     const entry = this._runQuery({ tables, queryFn, listeners: new Set(), previousData: null });
     this._entries.set(key, entry as ICacheEntry<unknown>);
+    // Nobody listens yet: the caller may be a render that never commits.
+    this._scheduleGc(key);
     return entry;
   }
 
-  subscribeToEntry(props: ISubscribeToEntryProps): () => void {
+  /** Creates the entry when it is missing, so subscribing never depends on a previous `getOrCreateEntry`. */
+  subscribeToEntry<T>(props: ISubscribeToEntryProps<T>): () => void {
     const {
       key,
+      tables,
+      queryFn,
       listener,
     } = props;
-    const entry = this._entries.get(key);
-    if (!entry) return () => { };
+    const { listeners } = this.getOrCreateEntry({ key, tables, queryFn });
 
-    entry.listeners.add(listener);
+    listeners.add(listener);
+    this._cancelGc(key);
 
     return () => {
-      entry.listeners.delete(listener);
+      listeners.delete(listener);
 
-      if (entry.listeners.size === 0 && this._entries.get(key)?.listeners === entry.listeners) {
-        this._entries.delete(key);
+      // `listeners` is shared by every re-run of the entry, so identity tells whether the key still holds this one.
+      if (listeners.size === 0 && this._entries.get(key)?.listeners === listeners) {
+        this._scheduleGc(key);
       }
     };
   }
@@ -104,7 +121,11 @@ export class QueryCache {
     const changed = new Set(tables);
     for (const [key, entry] of this._entries) {
       if (!entry.tables.some((table) => changed.has(table))) continue;
-      if (entry.listeners.size === 0) continue;
+      if (entry.listeners.size === 0) {
+        // Nobody would see a re-run, and keeping it would hand stale rows to the next reader.
+        this._removeEntry(key);
+        continue;
+      }
 
       const next = this._runQuery({
         tables: entry.tables,
@@ -119,6 +140,29 @@ export class QueryCache {
     for (const { tables: watched, listener } of this._tableListeners.values()) {
       if (watched.some((table) => changed.has(table))) listener();
     }
+  }
+
+  private _scheduleGc(key: string): void {
+    this._cancelGc(key);
+    const timer = setTimeout(() => {
+      this._gcTimers.delete(key);
+      if (this._entries.get(key)?.listeners.size === 0) this._entries.delete(key);
+    }, this._gcDelayMs);
+    // Node only (e.g. an app's Jest run): a pending eviction must not keep the process alive.
+    (timer as { unref?: () => void }).unref?.();
+    this._gcTimers.set(key, timer);
+  }
+
+  private _cancelGc(key: string): void {
+    const timer = this._gcTimers.get(key);
+    if (timer === undefined) return;
+    clearTimeout(timer);
+    this._gcTimers.delete(key);
+  }
+
+  private _removeEntry(key: string): void {
+    this._cancelGc(key);
+    this._entries.delete(key);
   }
 
   private _runQuery<T>(props: IRunQueryProps<T>): ICacheEntry<T> {

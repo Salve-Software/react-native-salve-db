@@ -1,4 +1,5 @@
 import { QueryCache } from '../QueryCache.class';
+import { ENTRY_GC_DELAY_MS } from '../constants';
 
 function makeCache() {
   let capturedListener: ((tables: string[]) => void) | null = null;
@@ -15,6 +16,10 @@ function makeCache() {
     fireNativeChange: (tables: string[]) => capturedListener?.(tables),
   };
 }
+
+// Entries are collected by a timer, so every test runs on a fake clock.
+beforeEach(() => { jest.useFakeTimers(); });
+afterEach(() => { jest.useRealTimers(); });
 
 describe('QueryCache — subscribeNative / unsubscribeNative', () => {
   test('subscribes exactly once even if called repeatedly', () => {
@@ -78,28 +83,22 @@ describe('QueryCache — per-table invalidation', () => {
     cache.subscribeNative();
 
     let usersCallCount = 0;
-    const usersEntry = cache.getOrCreateEntry({
-      key: 'users',
-      tables: ['users'],
-      queryFn: () => {
-        usersCallCount++;
-        return [{ id: usersCallCount }];
-      },
-    });
+    const usersQuery = () => {
+      usersCallCount++;
+      return [{ id: usersCallCount }];
+    };
+    const usersEntry = cache.getOrCreateEntry({ key: 'users', tables: ['users'], queryFn: usersQuery });
     let postsCallCount = 0;
-    const postsEntry = cache.getOrCreateEntry({
-      key: 'posts',
-      tables: ['posts'],
-      queryFn: () => {
-        postsCallCount++;
-        return [{ id: postsCallCount }];
-      },
-    });
+    const postsQuery = () => {
+      postsCallCount++;
+      return [{ id: postsCallCount }];
+    };
+    const postsEntry = cache.getOrCreateEntry({ key: 'posts', tables: ['posts'], queryFn: postsQuery });
 
     const usersListener = jest.fn();
     const postsListener = jest.fn();
-    cache.subscribeToEntry({ key: 'users', listener: usersListener });
-    cache.subscribeToEntry({ key: 'posts', listener: postsListener });
+    cache.subscribeToEntry({ key: 'users', tables: ['users'], queryFn: usersQuery, listener: usersListener });
+    cache.subscribeToEntry({ key: 'posts', tables: ['posts'], queryFn: postsQuery, listener: postsListener });
 
     fireNativeChange(['users']);
 
@@ -118,15 +117,12 @@ describe('QueryCache — per-table invalidation', () => {
     cache.subscribeNative();
 
     let shouldThrow = false;
-    cache.getOrCreateEntry({
-      key: 'users',
-      tables: ['users'],
-      queryFn: () => {
-        if (shouldThrow) throw new Error('refetch failed');
-        return [{ id: 1 }];
-      },
-    });
-    cache.subscribeToEntry({ key: 'users', listener: jest.fn() });
+    const queryFn = () => {
+      if (shouldThrow) throw new Error('refetch failed');
+      return [{ id: 1 }];
+    };
+    cache.getOrCreateEntry({ key: 'users', tables: ['users'], queryFn });
+    cache.subscribeToEntry({ key: 'users', tables: ['users'], queryFn, listener: jest.fn() });
 
     shouldThrow = true;
     fireNativeChange(['users']);
@@ -143,7 +139,7 @@ describe('QueryCache — per-table invalidation', () => {
     expect(cache.getSnapshot('users')).toBe(cache.getSnapshot('users'));
   });
 
-  test('does not re-run queryFn for an entry that was never claimed by a subscriber', () => {
+  test('drops, without re-running, an entry that was never claimed by a subscriber', () => {
     const { cache, fireNativeChange } = makeCache();
     cache.subscribeNative();
 
@@ -156,52 +152,152 @@ describe('QueryCache — per-table invalidation', () => {
     fireNativeChange(['users']);
 
     expect(queryFn).toHaveBeenCalledTimes(1); // only the initial creation
+    // Its rows predate the write, so nobody may read them again.
+    expect(cache.getSnapshot('users')).toBeUndefined();
   });
 
-  test('an unclaimed entry can still be picked up by a subscriber after a table change', () => {
+  test('a write to another table leaves an unclaimed entry alone', () => {
     const { cache, fireNativeChange } = makeCache();
     cache.subscribeNative();
 
-    cache.getOrCreateEntry({ key: 'users', tables: ['users'], queryFn: () => [{ id: 1 }] });
+    const entry = cache.getOrCreateEntry({ key: 'users', tables: ['users'], queryFn: () => [{ id: 1 }] });
+    fireNativeChange(['posts']);
+
+    expect(cache.getSnapshot('users')).toBe(entry);
+  });
+
+  test('a subscriber arriving after an unclaimed entry was dropped gets a fresh result', () => {
+    const { cache, fireNativeChange } = makeCache();
+    cache.subscribeNative();
+
+    let rows = [{ id: 1 }];
+    const queryFn = jest.fn(() => rows);
+    cache.getOrCreateEntry({ key: 'users', tables: ['users'], queryFn });
+
+    rows = [{ id: 1 }, { id: 2 }];
     fireNativeChange(['users']);
 
-    const listener = jest.fn();
-    cache.subscribeToEntry({ key: 'users', listener });
+    cache.subscribeToEntry({ key: 'users', tables: ['users'], queryFn, listener: jest.fn() });
 
-    expect(cache.getSnapshot('users')).toBeDefined();
+    expect(cache.getSnapshot('users')?.data).toEqual([{ id: 1 }, { id: 2 }]);
+    expect(queryFn).toHaveBeenCalledTimes(2);
   });
 });
 
 describe('QueryCache — subscribeToEntry lifecycle', () => {
-  test('evicts the entry once its last listener unsubscribes', () => {
-    const { cache } = makeCache();
-    cache.getOrCreateEntry({ key: 'users', tables: ['users'], queryFn: () => [{ id: 1 }] });
+  const usersQuery = () => [{ id: 1 }];
+  const subscribeToUsers = (cache: QueryCache, queryFn: () => unknown[] = usersQuery, listener: () => void = jest.fn()) =>
+    cache.subscribeToEntry({ key: 'users', tables: ['users'], queryFn, listener });
 
-    const unsubA = cache.subscribeToEntry({ key: 'users', listener: jest.fn() });
-    const unsubB = cache.subscribeToEntry({ key: 'users', listener: jest.fn() });
+  test('creates the entry when nothing created it before', () => {
+    const { cache } = makeCache();
+    const queryFn = jest.fn().mockReturnValue([{ id: 1 }]);
+
+    subscribeToUsers(cache, queryFn);
+
+    expect(queryFn).toHaveBeenCalledTimes(1);
+    expect(cache.getSnapshot('users')?.data).toEqual([{ id: 1 }]);
+  });
+
+  test('reuses the entry created during render instead of running the query again', () => {
+    const { cache } = makeCache();
+    const queryFn = jest.fn().mockReturnValue([{ id: 1 }]);
+    const entry = cache.getOrCreateEntry({ key: 'users', tables: ['users'], queryFn });
+
+    subscribeToUsers(cache, queryFn);
+
+    expect(queryFn).toHaveBeenCalledTimes(1);
+    expect(cache.getSnapshot('users')).toBe(entry);
+  });
+
+  test('keeps the entry for the grace period after its last listener unsubscribes, then evicts it', () => {
+    const { cache } = makeCache();
+    const unsubA = subscribeToUsers(cache);
+    const unsubB = subscribeToUsers(cache);
 
     unsubA();
+    jest.advanceTimersByTime(ENTRY_GC_DELAY_MS * 2);
     expect(cache.getSnapshot('users')).toBeDefined(); // still one listener left
 
     unsubB();
+    jest.advanceTimersByTime(ENTRY_GC_DELAY_MS - 1);
+    expect(cache.getSnapshot('users')).toBeDefined();
+
+    jest.advanceTimersByTime(1);
     expect(cache.getSnapshot('users')).toBeUndefined();
   });
 
-  test('unsubscribing from a key with no entry is a no-op', () => {
+  // What React StrictMode does to every effect: subscribe, unsubscribe, subscribe again.
+  test('a re-subscribe within the grace period keeps the same entry and its updates', () => {
+    const { cache, fireNativeChange } = makeCache();
+    cache.subscribeNative();
+
+    let rows = [{ id: 1 }];
+    const queryFn = jest.fn(() => rows);
+    const listener = jest.fn();
+
+    const entry = cache.getOrCreateEntry({ key: 'users', tables: ['users'], queryFn });
+    subscribeToUsers(cache, queryFn, listener)();
+    subscribeToUsers(cache, queryFn, listener);
+
+    expect(cache.getSnapshot('users')).toBe(entry);
+    expect(queryFn).toHaveBeenCalledTimes(1);
+
+    // The pending eviction of the first unsubscribe must not fire on the entry that is in use again.
+    jest.advanceTimersByTime(ENTRY_GC_DELAY_MS * 2);
+    expect(cache.getSnapshot('users')).toBe(entry);
+
+    rows = [{ id: 1 }, { id: 2 }];
+    fireNativeChange(['users']);
+
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(cache.getSnapshot('users')?.data).toEqual([{ id: 1 }, { id: 2 }]);
+  });
+
+  test('evicts an entry that no subscriber ever claimed once the grace period is over', () => {
     const { cache } = makeCache();
-    expect(() => cache.subscribeToEntry({ key: 'missing', listener: jest.fn() })()).not.toThrow();
+    cache.getOrCreateEntry({ key: 'users', tables: ['users'], queryFn: usersQuery });
+
+    jest.advanceTimersByTime(ENTRY_GC_DELAY_MS - 1);
+    expect(cache.getSnapshot('users')).toBeDefined();
+
+    jest.advanceTimersByTime(1);
+    expect(cache.getSnapshot('users')).toBeUndefined();
+  });
+
+  test('an unsubscribe that arrives after unsubscribeNative() cleared the cache is a no-op', () => {
+    const { cache } = makeCache();
+    cache.subscribeNative();
+    const unsubscribe = subscribeToUsers(cache);
+
+    cache.unsubscribeNative();
+
+    expect(() => unsubscribe()).not.toThrow();
+    expect(jest.getTimerCount()).toBe(0);
+    expect(cache.getSnapshot('users')).toBeUndefined();
+  });
+
+  test('unsubscribeNative() cancels the pending evictions', () => {
+    const { cache } = makeCache();
+    cache.subscribeNative();
+    cache.getOrCreateEntry({ key: 'users', tables: ['users'], queryFn: usersQuery });
+    expect(jest.getTimerCount()).toBe(1);
+
+    cache.unsubscribeNative();
+
+    expect(jest.getTimerCount()).toBe(0);
   });
 
   test('still evicts the entry after a table change replaced it with a new object reference', () => {
     const { cache, fireNativeChange } = makeCache();
     cache.subscribeNative();
-    cache.getOrCreateEntry({ key: 'users', tables: ['users'], queryFn: () => [{ id: 1 }] });
 
-    const unsubscribe = cache.subscribeToEntry({ key: 'users', listener: jest.fn() });
+    const unsubscribe = subscribeToUsers(cache);
 
     fireNativeChange(['users']);
 
     unsubscribe();
+    jest.advanceTimersByTime(ENTRY_GC_DELAY_MS);
     expect(cache.getSnapshot('users')).toBeUndefined();
   });
 });

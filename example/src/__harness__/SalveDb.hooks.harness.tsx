@@ -239,6 +239,122 @@ describe('useQuery — deps drive re-query, not just table writes', () => {
   });
 });
 
+/** Same query as `FilteredQueryProbe`, but the filter value is not listed in `deps`. */
+function UndeclaredFilterProbe<TSchema extends AnySchema>({ schema, minId, onResult }: {
+  schema: TSchema;
+  minId: number;
+  onResult: (result: UseQueryResultOf<TSchema>) => void;
+}) {
+  const result = useQuery({
+    schema,
+    queryFn: (q) => q.where(gte('id', minId)).orderBy('id', 'asc').limit(50),
+  });
+  useEffect(() => onResult(result));
+  return null;
+}
+
+describe('useQuery — the cache is keyed by the query itself', () => {
+  it('two components with different filters and the same deps each get their own rows', async () => {
+    const schema = {
+      name: uniqueName('hook_own_rows'),
+      version: 1,
+      primaryKey: 'id',
+      columns: { id: { type: 'integer' } },
+    } satisfies AnySchema;
+    const config = { name: uniqueName('e2e_own_rows_query') };
+
+    let latestAll: UseQueryResultOf<typeof schema> | undefined;
+    let latestTail: UseQueryResultOf<typeof schema> | undefined;
+
+    await render(
+      <SalveDbProvider config={config} schemas={[schema]}>
+        <UndeclaredFilterProbe schema={schema} minId={1} onResult={(result) => { latestAll = result; }} />
+        <UndeclaredFilterProbe schema={schema} minId={3} onResult={(result) => { latestTail = result; }} />
+      </SalveDbProvider>
+    );
+
+    await waitFor(() => {
+      expect(latestAll?.data).toEqual([]);
+      expect(latestTail?.data).toEqual([]);
+    });
+
+    Database.insert(schema).values({ id: 1 }).execute();
+    Database.insert(schema).values({ id: 2 }).execute();
+    Database.insert(schema).values({ id: 3 }).execute();
+    Database.insert(schema).values({ id: 4 }).execute();
+
+    await waitFor(() => {
+      expect(latestAll?.data).toEqual([row(1), row(2), row(3), row(4)]);
+      expect(latestTail?.data).toEqual([row(3), row(4)]);
+    });
+  });
+
+  it('a filter value that is not in deps still re-runs the query when it changes', async () => {
+    const schema = {
+      name: uniqueName('hook_undeclared_dep'),
+      version: 1,
+      primaryKey: 'id',
+      columns: { id: { type: 'integer' } },
+    } satisfies AnySchema;
+    const config = { name: uniqueName('e2e_undeclared_dep_query') };
+
+    let latest: UseQueryResultOf<typeof schema> | undefined;
+
+    const { rerender } = await render(
+      <SalveDbProvider config={config} schemas={[schema]}>
+        <UndeclaredFilterProbe schema={schema} minId={1} onResult={(result) => { latest = result; }} />
+      </SalveDbProvider>
+    );
+
+    await waitFor(() => expect(latest?.data).toEqual([]));
+
+    Database.insert(schema).values({ id: 1 }).execute();
+    Database.insert(schema).values({ id: 2 }).execute();
+    Database.insert(schema).values({ id: 3 }).execute();
+
+    await waitFor(() => expect(latest?.data).toEqual([row(1), row(2), row(3)]));
+
+    await rerender(
+      <SalveDbProvider config={config} schemas={[schema]}>
+        <UndeclaredFilterProbe schema={schema} minId={3} onResult={(result) => { latest = result; }} />
+      </SalveDbProvider>
+    );
+
+    await waitFor(() => expect(latest?.data).toEqual([row(3)]));
+  });
+});
+
+describe('useQuery — inside React.StrictMode', () => {
+  it('still follows writes after StrictMode replays the subscription', async () => {
+    const schema = {
+      name: uniqueName('hook_strict'),
+      version: 1,
+      primaryKey: 'id',
+      columns: { id: { type: 'integer' } },
+    } satisfies AnySchema;
+    const config = { name: uniqueName('e2e_strict_query') };
+
+    let latest: UseQueryResultOf<typeof schema> | undefined;
+
+    // StrictMode sits inside the provider: only the query's own effects are replayed here.
+    await render(
+      <SalveDbProvider config={config} schemas={[schema]}>
+        <React.StrictMode>
+          <QueryProbe schema={schema} onResult={(result) => { latest = result; }} />
+        </React.StrictMode>
+      </SalveDbProvider>
+    );
+
+    await waitFor(() => expect(latest?.data).toEqual([]));
+
+    Database.insert(schema).values({ id: 1 }).execute();
+    await waitFor(() => expect(latest?.data).toEqual([row(1)]));
+
+    Database.insert(schema).values({ id: 2 }).execute();
+    await waitFor(() => expect(latest?.data).toEqual([row(1), row(2)]));
+  });
+});
+
 function UnindexedWhereProbe<TSchema extends AnySchema>({ schema, onResult }: {
   schema: TSchema;
   onResult: (result: UseQueryResultOf<TSchema>) => void;

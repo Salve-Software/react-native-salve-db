@@ -6,6 +6,8 @@ import { SalveDbContext } from '../../../provider/SalveDbContext';
 import type { IDatabaseReadyState } from '../../../provider/types';
 import React from 'react';
 import { act, renderHook } from '@testing-library/react-native';
+import { eq } from '../../../utils';
+import { ENTRY_GC_DELAY_MS } from '../../../cache/constants';
 
 const mockBridgeExecute = jest.fn();
 
@@ -34,6 +36,7 @@ jest.mock('../../../cache', () => {
 });
 
 const { useQuery } = require('../index') as typeof import('../index');
+const { queryCache } = require('../../../cache') as typeof import('../../../cache');
 
 const schema: AnySchema = {
   name: 'items',
@@ -50,6 +53,9 @@ const readyState: IDatabaseReadyState = { isReady: true, isLoading: false, error
 
 beforeEach(() => {
   mockBridgeExecute.mockReset();
+  // An entry outlives its component for a grace period, so each test starts from an empty cache.
+  queryCache.unsubscribeNative();
+  queryCache.subscribeNative();
 });
 
 /**
@@ -89,5 +95,162 @@ describe('useQuery — reactivity across a not-ready → ready transition', () =
     await act(async () => capturedNativeCallback?.(['items']));
 
     expect(result.current.data).toEqual([{ id: 1, label: 'a' }, { id: 2, label: 'b' }]);
+  });
+});
+
+/** A table of `items` behind the fake bridge: answers `WHERE "id" = ?` like SQLite would. */
+function serveItems(items: Array<[number, string]>) {
+  mockBridgeExecute.mockImplementation((_sql: string, params: unknown[]): QueryResult => ({
+    columns: ['id', 'label'],
+    rows: params.length === 0 ? items : items.filter(([id]) => id === params[0]),
+  }));
+}
+
+function ReadyWrapper({ children }: { children: React.ReactNode }) {
+  return <SalveDbContext.Provider value={readyState}>{children}</SalveDbContext.Provider>;
+}
+
+describe('useQuery — one cache entry per query', () => {
+  test('two components on the same table, with the same deps and different filters, each get their own rows', async () => {
+    serveItems([[1, 'a'], [2, 'b']]);
+
+    const first = await renderHook(
+      () => useQuery({ schema, queryFn: (q: SelectQueryBuilder<AnySchema>) => q.where(eq('id', 1)).limit(10) }),
+      { wrapper: ReadyWrapper },
+    );
+    const second = await renderHook(
+      () => useQuery({ schema, queryFn: (q: SelectQueryBuilder<AnySchema>) => q.where(eq('id', 2)).limit(10) }),
+      { wrapper: ReadyWrapper },
+    );
+
+    expect(first.result.current.data).toEqual([{ id: 1, label: 'a' }]);
+    expect(second.result.current.data).toEqual([{ id: 2, label: 'b' }]);
+
+    // And each keeps following its own query after a write.
+    serveItems([[1, 'a2'], [2, 'b2']]);
+    await act(async () => capturedNativeCallback?.(['items']));
+
+    expect(first.result.current.data).toEqual([{ id: 1, label: 'a2' }]);
+    expect(second.result.current.data).toEqual([{ id: 2, label: 'b2' }]);
+  });
+
+  test('a filter value that changes between renders switches to the rows of the new query in the same render', async () => {
+    serveItems([[1, 'a'], [2, 'b']]);
+
+    const { result, rerender } = await renderHook(
+      ({ id }: { id: number }) => useQuery({ schema, queryFn: (q: SelectQueryBuilder<AnySchema>) => q.where(eq('id', id)).limit(10) }),
+      { wrapper: ReadyWrapper, initialProps: { id: 1 } },
+    );
+    expect(result.current.data).toEqual([{ id: 1, label: 'a' }]);
+
+    // No `deps` were passed: the key follows the query on its own.
+    await act(async () => rerender({ id: 2 }));
+
+    expect(result.current).toEqual({ data: [{ id: 2, label: 'b' }], error: null, isLoading: false });
+  });
+
+  test('two components running the same query share one execution', async () => {
+    serveItems([[1, 'a']]);
+    const sameQuery = () => useQuery({ schema, queryFn: (q: SelectQueryBuilder<AnySchema>) => q.where(eq('id', 1)).limit(10) });
+
+    const first = await renderHook(sameQuery, { wrapper: ReadyWrapper });
+    const second = await renderHook(sameQuery, { wrapper: ReadyWrapper });
+
+    expect(mockBridgeExecute).toHaveBeenCalledTimes(1);
+    expect(second.result.current.data).toBe(first.result.current.data);
+  });
+});
+
+describe('useQuery — subscription lifecycle', () => {
+  test('returns the rows on the very first render once the db is ready', async () => {
+    serveItems([[1, 'a']]);
+    const renders: Array<ReturnType<typeof useQuery>> = [];
+
+    await renderHook(
+      () => {
+        const state = useQuery({ schema, queryFn: (q: SelectQueryBuilder<AnySchema>) => q.limit(10) });
+        renders.push(state);
+        return state;
+      },
+      { wrapper: ReadyWrapper },
+    );
+
+    expect(renders[0]).toEqual({ data: [{ id: 1, label: 'a' }], error: null, isLoading: false });
+  });
+
+  // In development StrictMode runs every effect as setup, cleanup, setup. This test renderer
+  // only repeats the render, so the subscription is replayed by hand the way React Native does it.
+  test('inside React.StrictMode, a write to the table still updates the component', async () => {
+    const useSyncExternalStore = React.useSyncExternalStore;
+    const strictEffects = jest.spyOn(React, 'useSyncExternalStore').mockImplementation((subscribe, getSnapshot) => {
+      const replayed = React.useCallback((onStoreChange: () => void) => {
+        subscribe(onStoreChange)();
+        return subscribe(onStoreChange);
+      }, [subscribe]);
+      return useSyncExternalStore(replayed, getSnapshot);
+    });
+
+    try {
+      serveItems([[1, 'a']]);
+
+      const { result } = await renderHook(
+        () => useQuery({ schema, queryFn: (q: SelectQueryBuilder<AnySchema>) => q.limit(10) }),
+        { wrapper: ({ children }: { children: React.ReactNode }) => <React.StrictMode><ReadyWrapper>{children}</ReadyWrapper></React.StrictMode> },
+      );
+      expect(result.current.data).toEqual([{ id: 1, label: 'a' }]);
+
+      serveItems([[1, 'a'], [2, 'b']]);
+      await act(async () => capturedNativeCallback?.(['items']));
+
+      expect(result.current.data).toEqual([{ id: 1, label: 'a' }, { id: 2, label: 'b' }]);
+    } finally {
+      strictEffects.mockRestore();
+    }
+  });
+
+  test('a remount shortly after an unmount reuses the result; once the grace period is over the query runs again', async () => {
+    jest.useFakeTimers();
+    try {
+      serveItems([[1, 'a']]);
+      const mount = () => renderHook(
+        () => useQuery({ schema, queryFn: (q: SelectQueryBuilder<AnySchema>) => q.where(eq('id', 1)).limit(10) }),
+        { wrapper: ReadyWrapper },
+      );
+
+      const first = await mount();
+      expect(mockBridgeExecute).toHaveBeenCalledTimes(1);
+      await first.unmount();
+
+      const second = await mount();
+      expect(second.result.current.data).toEqual([{ id: 1, label: 'a' }]);
+      expect(mockBridgeExecute).toHaveBeenCalledTimes(1);
+      await second.unmount();
+
+      jest.advanceTimersByTime(ENTRY_GC_DELAY_MS);
+
+      const third = await mount();
+      expect(third.result.current.data).toEqual([{ id: 1, label: 'a' }]);
+      expect(mockBridgeExecute).toHaveBeenCalledTimes(2);
+      await third.unmount();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test('a write that lands while nobody is mounted is not served stale to the next mount', async () => {
+    serveItems([[1, 'a']]);
+    const mount = () => renderHook(
+      () => useQuery({ schema, queryFn: (q: SelectQueryBuilder<AnySchema>) => q.where(eq('id', 1)).limit(10) }),
+      { wrapper: ReadyWrapper },
+    );
+
+    const first = await mount();
+    await first.unmount();
+
+    serveItems([[1, 'changed']]);
+    await act(async () => capturedNativeCallback?.(['items']));
+
+    const second = await mount();
+    expect(second.result.current.data).toEqual([{ id: 1, label: 'changed' }]);
   });
 });
