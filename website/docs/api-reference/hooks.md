@@ -37,15 +37,16 @@ SQL, or native background sync). Requires [`useDatabaseReady`](#usedatabaseready
 `register`. If `schema.sync?.enabled` is `true`, mounting also requests a read sync for that
 schema.
 
-`deps` is compared with a stable structural stringify — pass any primitive/array/object values
-your `queryFn` closure depends on (e.g. a filter value), the same way you would a `useEffect` deps
-array.
+The result is cached by the compiled query (its SQL text and parameters) plus `deps`, so two
+components share a result only when they run the same query. A value your `queryFn` closure uses
+in `where`/`limit`/`offset` (e.g. a filter value) is part of the query and doesn't have to be
+listed. `deps` is optional and compared with a stable structural stringify; use it for an input
+that must re-run the query without changing its SQL or parameters.
 
 ```ts
 const { data, isLoading, error } = useQuery({
   schema: UserSchema,
   queryFn: (q) => q.where(eq('active', true)).orderBy('createdAt', 'desc'),
-  deps: [],
 });
 ```
 

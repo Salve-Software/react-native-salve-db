@@ -49,6 +49,7 @@ interface ISelectQueryBuilder<TSchema> {
   orderBy(column: keyof InferSelectModel<TSchema>, direction?: "asc" | "desc"): this;
   limit(n: number): this;
   offset(n: number): this;
+  toSQL(): { sql: string; params: SqlValue[] };
   execute(): InferSelectModel<TSchema>[];
 }
 ```
@@ -65,6 +66,9 @@ const activeUsers = Database
 Todo `select` (e `count`) exclui automaticamente linhas com soft delete — o builder adiciona um AND
 com `"deletedAt" IS NULL` à cláusula `WHERE`; veja
 [Schemas](../guides/schemas.md#a-coluna-injetada-deletedat-e-soft-deletes).
+
+`toSQL()` executa a mesma validação de `execute()` e retorna o SQL e os parâmetros sem tocar no
+banco de dados — útil para inspecionar no que uma query é compilada.
 
 ### O limite obrigatório de `.limit()`
 

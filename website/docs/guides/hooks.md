@@ -27,8 +27,11 @@ function useQuery<TSchema extends AnySchema>(props: {
   against this table re-runs `queryFn` and re-renders.
 - `queryFn` — receives a `select` query builder already scoped to `schema`; apply
   `where`/`orderBy`/`limit`/`offset` here. See the [Query Builder](../guides/query-builder.md) guide.
-- `deps` — extra reactive inputs (JSON-serializable) beyond `schema`, e.g. a search term.
-  Changing `deps` re-runs the query the same way a table write does.
+- `deps` — optional. The cache follows the query itself: `queryFn` is compiled on every
+  render (without running it) and the result is cached by its SQL and parameters, so a value
+  used in `where`/`limit`/`offset`, e.g. a search term, switches to the new query on its own.
+  Pass `deps` (JSON-serializable) only for an input that must re-run the query without
+  changing its SQL or parameters.
 
 `data` is `null` until the first result lands; `isLoading` is `true` while
 `SalveDbProvider` is still booting (`useDatabaseReady`) or while this specific
@@ -49,7 +52,6 @@ function UserList({ search }: { search: string }) {
   const { data, isLoading, error } = useQuery({
     schema: UserSchema,
     queryFn: (q) => q.where(eq('name', search)).orderBy('updatedAt', 'desc').limit(50),
-    deps: [search],
   });
 
   if (isLoading) return <LoadingSpinner />;

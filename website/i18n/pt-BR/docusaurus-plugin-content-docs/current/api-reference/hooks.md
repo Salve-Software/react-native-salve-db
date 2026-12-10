@@ -37,15 +37,16 @@ internamente — `data` permanece `null` e `isLoading` permanece `true` até que
 tenha terminado `configure`/`register`. Se `schema.sync?.enabled` for `true`, a montagem também
 solicita um sync de leitura para aquele schema.
 
-`deps` é comparado com uma stringificação estrutural estável — passe quaisquer valores
-primitivos/array/objeto dos quais seu closure `queryFn` depende (por exemplo, um valor de filtro),
-da mesma forma que você faria com um array de deps de `useEffect`.
+O resultado é guardado em cache pela query compilada (o SQL e os parâmetros) mais `deps`, então
+dois componentes só compartilham um resultado quando executam a mesma query. Um valor que seu
+closure `queryFn` usa em `where`/`limit`/`offset` (por exemplo, um valor de filtro) faz parte da
+query e não precisa ser listado. `deps` é opcional e comparado com uma stringificação estrutural
+estável; use-o para uma entrada que deva re-executar a query sem mudar o SQL nem os parâmetros.
 
 ```ts
 const { data, isLoading, error } = useQuery({
   schema: UserSchema,
   queryFn: (q) => q.where(eq('active', true)).orderBy('createdAt', 'desc'),
-  deps: [],
 });
 ```
 
