@@ -37,6 +37,13 @@ function useQuery<TSchema extends AnySchema>(props: {
   (serializáveis em JSON) apenas para uma entrada que deva re-executar a query
   sem mudar o SQL nem os parâmetros.
 
+Uma escrita na tabela re-executa a query, mas o componente só re-renderiza
+quando o resultado mudou: uma escrita que não toca nas linhas que a query
+retorna deixa `data` como o mesmo array. Quando o resultado muda, as linhas
+que continuaram iguais mantêm seus objetos (elas são casadas pela chave
+primária), então um item de lista envolvido em `React.memo` só re-renderiza
+para a própria linha.
+
 `data` é `null` até que o primeiro resultado chegue; `isLoading` é `true`
 enquanto o `SalveDbProvider` ainda está inicializando (`useDatabaseReady`) ou
 enquanto esta query específica ainda não produziu um resultado; `error`
