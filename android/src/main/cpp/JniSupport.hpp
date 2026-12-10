@@ -46,6 +46,7 @@ void throwIfJavaExceptionPending(JNIEnv* env, const std::string& context);
 
 // Resolves and caches a global ref to `binaryClassName`. Returns nullptr
 // (clearing the pending exception) if the class can't be found.
+// A class resolved here needs a keep rule in android/consumer-rules.pro, or R8 strips it.
 jclass resolveGlobalClass(JNIEnv* env, const char* binaryClassName);
 
 } // namespace margelo::nitro::salvedb::platform

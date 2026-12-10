@@ -35,6 +35,7 @@
     "!cpp/tests",
     "nitro.json",
     "android/build.gradle",
+    "android/consumer-rules.pro",
     "android/fix-prefab.gradle",
     "android/gradle.properties",
     "android/CMakeLists.txt",
