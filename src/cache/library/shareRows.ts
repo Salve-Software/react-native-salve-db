@@ -21,7 +21,9 @@ export function shareRows<T>(previous: T[] | null, next: T[], rowKey?: (row: T) 
 
     if (rowKey !== undefined && (candidate === undefined || !Object.is(rowKey(candidate), rowKey(row)))) {
       // Built only once a row is out of place: an unchanged or append-only result never pays for it.
-      previousByKey ??= new Map(previous.map((previousRow) => [rowKey(previousRow), previousRow]));
+      if (previousByKey === null) {
+        previousByKey = new Map(previous.map((previousRow) => [rowKey(previousRow), previousRow]));
+      }
       candidate = previousByKey.get(rowKey(row));
     }
 
