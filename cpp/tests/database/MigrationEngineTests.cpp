@@ -35,6 +35,27 @@ bool indexExists(SQLiteConnection& conn, const std::string& indexName) {
   return !result.rows.empty();
 }
 
+// Empty when the index doesn't exist.
+std::string tableOfIndex(SQLiteConnection& conn, const std::string& indexName) {
+  auto result = conn.execute("SELECT tbl_name FROM sqlite_master WHERE type = 'index' AND name = ?", { indexName });
+  return result.rows.empty() ? std::string{} : std::get<std::string>(result.rows[0][0]);
+}
+
+std::vector<std::string> columnsOfIndex(SQLiteConnection& conn, const std::string& indexName) {
+  // PRAGMA index_info columns: seqno, cid, name
+  auto result = conn.execute("PRAGMA index_info(\"" + indexName + "\")", {});
+  std::vector<std::string> cols;
+  for (auto& row : result.rows) cols.push_back(std::get<std::string>(row[2]));
+  return cols;
+}
+
+// The "detail" column of EXPLAIN QUERY PLAN for a single-step query.
+std::string queryPlanOf(SQLiteConnection& conn, const std::string& sql) {
+  auto result = conn.execute("EXPLAIN QUERY PLAN " + sql, {});
+  REQUIRE(result.rows.size() == 1);
+  return std::get<std::string>(result.rows[0][3]);
+}
+
 } // namespace
 
 TEST_CASE("registerSchema creates table and indexes from a new schema", "[migration]") {
@@ -149,6 +170,137 @@ TEST_CASE("ADD COLUMN respects unique: true", "[migration]") {
 
   conn->execute("INSERT INTO widgets (id, email) VALUES (1, 'a@a.com')", {});
   CHECK_THROWS(conn->execute("INSERT INTO widgets (id, email) VALUES (2, 'a@a.com')", {}));
+}
+
+TEST_CASE("an index declared in a newer version is created on the existing table", "[migration]") {
+  auto conn = std::make_shared<SQLiteConnection>(uniqueDbPath("addindex"));
+  MigrationEngine engine(conn);
+
+  engine.registerSchema(MigrationEngine::parseSchemaJson(R"({
+    "name": "items", "version": 2, "primaryKey": "Id",
+    "columns": { "Id": { "type": "integer" }, "A": { "type": "text" } }
+  })"));
+  conn->execute("INSERT INTO items (Id, A) VALUES (1, 'x')", {});
+  REQUIRE_FALSE(indexExists(*conn, "idx_items_a"));
+  REQUIRE_THAT(queryPlanOf(*conn, "SELECT Id FROM items WHERE A = 'x'"), ContainsSubstring("SCAN"));
+
+  std::string v3 = R"({
+    "name": "items", "version": 3, "primaryKey": "Id",
+    "columns": { "Id": { "type": "integer" }, "A": { "type": "text" } },
+    "indexes": [{ "name": "idx_items_a", "columns": ["A"] }]
+  })";
+  engine.registerSchema(MigrationEngine::parseSchemaJson(v3));
+
+  REQUIRE(tableOfIndex(*conn, "idx_items_a") == "items");
+  REQUIRE(columnsOfIndex(*conn, "idx_items_a") == std::vector<std::string>{"A"});
+  // The planner picks it up, which is the whole point of declaring it.
+  REQUIRE_THAT(queryPlanOf(*conn, "SELECT Id FROM items WHERE A = 'x'"), ContainsSubstring("idx_items_a"));
+
+  auto row = conn->execute("SELECT A FROM items WHERE Id = 1", {});
+  REQUIRE(std::get<std::string>(row.rows[0][0]) == "x");
+  REQUIRE(storedVersion(*conn, "items") == 3);
+
+  // Registering the same schema again is a no-op for the index.
+  REQUIRE_NOTHROW(engine.registerSchema(MigrationEngine::parseSchemaJson(v3)));
+  REQUIRE(columnsOfIndex(*conn, "idx_items_a") == std::vector<std::string>{"A"});
+}
+
+TEST_CASE("an index over a column added in the same version bump is created after the column", "[migration]") {
+  auto conn = std::make_shared<SQLiteConnection>(uniqueDbPath("addindex_newcol"));
+  MigrationEngine engine(conn);
+
+  engine.registerSchema(MigrationEngine::parseSchemaJson(R"({
+    "name": "widgets", "version": 1, "primaryKey": "id",
+    "columns": { "id": { "type": "integer" }, "label": { "type": "text" } }
+  })"));
+  conn->execute("INSERT INTO widgets (id, label) VALUES (1, 'a')", {});
+
+  engine.registerSchema(MigrationEngine::parseSchemaJson(R"({
+    "name": "widgets", "version": 2, "primaryKey": "id",
+    "columns": {
+      "id": { "type": "integer" }, "label": { "type": "text" }, "sku": { "type": "text" }
+    },
+    "indexes": [{ "name": "idx_widgets_label_sku", "columns": ["label", "sku"] }]
+  })"));
+
+  REQUIRE(tableOfIndex(*conn, "idx_widgets_label_sku") == "widgets");
+  REQUIRE(columnsOfIndex(*conn, "idx_widgets_label_sku") == std::vector<std::string>{"label", "sku"});
+  REQUIRE(storedVersion(*conn, "widgets") == 2);
+}
+
+TEST_CASE("an index added without a version bump is still created", "[migration]") {
+  auto conn = std::make_shared<SQLiteConnection>(uniqueDbPath("addindex_sameversion"));
+  MigrationEngine engine(conn);
+
+  engine.registerSchema(MigrationEngine::parseSchemaJson(R"({
+    "name": "widgets", "version": 1, "primaryKey": "id",
+    "columns": { "id": { "type": "integer" }, "label": { "type": "text" } }
+  })"));
+  REQUIRE_FALSE(indexExists(*conn, "idx_widgets_label"));
+
+  // Same version: covers a table whose version was already bumped by a build that skipped the index.
+  engine.registerSchema(MigrationEngine::parseSchemaJson(R"({
+    "name": "widgets", "version": 1, "primaryKey": "id",
+    "columns": { "id": { "type": "integer" }, "label": { "type": "text" } },
+    "indexes": [{ "name": "idx_widgets_label", "columns": ["label"] }]
+  })"));
+
+  REQUIRE(tableOfIndex(*conn, "idx_widgets_label") == "widgets");
+  REQUIRE(columnsOfIndex(*conn, "idx_widgets_label") == std::vector<std::string>{"label"});
+  REQUIRE(storedVersion(*conn, "widgets") == 1);
+}
+
+TEST_CASE("a unique index declared in a newer version is enforced on the existing table", "[migration]") {
+  auto conn = std::make_shared<SQLiteConnection>(uniqueDbPath("addindex_unique"));
+  MigrationEngine engine(conn);
+
+  engine.registerSchema(MigrationEngine::parseSchemaJson(R"({
+    "name": "widgets", "version": 1, "primaryKey": "id",
+    "columns": { "id": { "type": "integer" }, "label": { "type": "text" } }
+  })"));
+  conn->execute("INSERT INTO widgets (id, label) VALUES (1, 'a')", {});
+  conn->execute("INSERT INTO widgets (id, label) VALUES (2, 'b')", {});
+
+  engine.registerSchema(MigrationEngine::parseSchemaJson(R"({
+    "name": "widgets", "version": 2, "primaryKey": "id",
+    "columns": { "id": { "type": "integer" }, "label": { "type": "text" } },
+    "indexes": [{ "name": "idx_widgets_label_unique", "columns": ["label"], "unique": true }]
+  })"));
+
+  REQUIRE(tableOfIndex(*conn, "idx_widgets_label_unique") == "widgets");
+  CHECK_THROWS_WITH(
+    conn->execute("INSERT INTO widgets (id, label) VALUES (3, 'a')", {}),
+    ContainsSubstring("SQLITE_CONSTRAINT"));
+  REQUIRE_NOTHROW(conn->execute("INSERT INTO widgets (id, label) VALUES (3, 'c')", {}));
+}
+
+TEST_CASE("a unique index that existing rows violate fails registration and rolls the migration back", "[migration]") {
+  auto conn = std::make_shared<SQLiteConnection>(uniqueDbPath("addindex_unique_violation"));
+  MigrationEngine engine(conn);
+
+  engine.registerSchema(MigrationEngine::parseSchemaJson(R"({
+    "name": "widgets", "version": 1, "primaryKey": "id",
+    "columns": { "id": { "type": "integer" }, "label": { "type": "text" } }
+  })"));
+  conn->execute("INSERT INTO widgets (id, label) VALUES (1, 'dup')", {});
+  conn->execute("INSERT INTO widgets (id, label) VALUES (2, 'dup')", {});
+
+  CHECK_THROWS_WITH(
+    engine.registerSchema(MigrationEngine::parseSchemaJson(R"({
+      "name": "widgets", "version": 2, "primaryKey": "id",
+      "columns": {
+        "id": { "type": "integer" }, "label": { "type": "text" }, "price": { "type": "real" }
+      },
+      "indexes": [{ "name": "idx_widgets_label_unique", "columns": ["label"], "unique": true }]
+    })")),
+    ContainsSubstring("SQLITE_CONSTRAINT"));
+
+  // The column added earlier in the same registration goes away with the rollback.
+  REQUIRE_FALSE(indexExists(*conn, "idx_widgets_label_unique"));
+  REQUIRE(columnsOf(*conn, "widgets") == std::vector<std::string>{"id", "label", "deletedAt"});
+  REQUIRE(storedVersion(*conn, "widgets") == 1);
+  auto rows = conn->execute("SELECT COUNT(*) FROM widgets", {});
+  REQUIRE(std::get<double>(rows.rows[0][0]) == 2.0);
 }
 
 TEST_CASE("removing a column from the schema leaves it orphaned with data intact", "[migration]") {

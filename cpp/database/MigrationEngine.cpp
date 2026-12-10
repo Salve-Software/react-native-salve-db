@@ -235,8 +235,13 @@ void MigrationEngine::createTable(const SchemaDef& schema) {
 
   ddl << "\n);";
   _db->exec(ddl.str());
+}
 
-  // Indexes
+// ── CREATE INDEX ──────────────────────────────────────────────────────────────
+
+// Runs on every registration, not only on CREATE TABLE, so an index declared
+// in a later schema version also lands on the table that already exists.
+void MigrationEngine::createIndexes(const SchemaDef& schema) {
   for (auto& idx : schema.indexes) {
     std::ostringstream idxDdl;
     idxDdl << "CREATE " << (idx.unique ? "UNIQUE " : "") << "INDEX IF NOT EXISTS \""
@@ -465,6 +470,7 @@ void MigrationEngine::registerSchema(const SchemaDef& schema) {
     columnsChanged = migrateTable(schema);
   }
 
+  createIndexes(schema);
   createChangeNotificationTrigger(schema);
 
   if (schema.sync.enabled) {

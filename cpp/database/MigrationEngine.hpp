@@ -44,8 +44,9 @@ struct SchemaDef {
 /**
  * Owns schema lifecycle for one SQLite connection: creates tables on first
  * registration, adds missing columns on version bumps (ADD COLUMN only, no
- * DROP/RENAME), and keeps sync triggers/relation indexes in sync with the
- * declared schema. Called once per schema via `registerSchema`.
+ * DROP/RENAME), creates the declared indexes that are missing, and keeps sync
+ * triggers/relation indexes in sync with the declared schema. Called once per
+ * schema via `registerSchema`.
  */
 class MigrationEngine {
 public:
@@ -61,6 +62,7 @@ private:
 
   void createTable(const SchemaDef& schema);
   bool migrateTable(const SchemaDef& schema); // true if a column was added
+  void createIndexes(const SchemaDef& schema); // IF NOT EXISTS, safe to repeat
 
   int storedVersion(const std::string& schemaName);
   void setStoredVersion(const std::string& schemaName, int version);
