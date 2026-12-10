@@ -23,6 +23,11 @@ declared `version` every time that schema is registered:
   itself may have added in a later release, so upgrading the package version is safe even
   without bumping your own schema version.
 
+On every registration, whatever the version, the engine also creates the declared
+[indexes](./schemas.md) the table doesn't have yet (`CREATE INDEX IF NOT EXISTS`). So an
+index added in a later version lands on the table that already exists. An index you stop
+declaring is left in place.
+
 ## Only `ADD COLUMN` — no `DROP`/`RENAME`
 
 The engine only ever adds columns. It never drops a column, renames a column, or changes a
@@ -35,6 +40,30 @@ column's type. This is intentional, not a missing feature:
 
 If you need to remove or rename a field, add the new column, migrate data in application
 code, and stop reading the old column — don't rely on the migration engine to drop it.
+
+## Changing the primary key or a column's type
+
+Neither can be done with `ADD COLUMN`, so `Database.register()` rejects when the declared
+schema disagrees with the table that already exists:
+
+- the declared `primaryKey` is not the table's primary key — the error names the table and
+  both keys;
+- a declared column already exists with a different storage class (`TEXT`, `INTEGER`,
+  `REAL` or `BLOB`) — the error names the column and both types. `integer`, `boolean` and
+  `datetime` are all stored as `INTEGER`, so they can replace each other.
+
+Nothing of the rejected version is applied: the table, its rows and the stored version stay
+as they were. To adopt the new definition, drop the table before calling `register()`, and
+the engine creates it again from the declared schema:
+
+```ts
+Database.execute('DROP TABLE IF EXISTS "links"');
+await Database.register({ schema: LinkSchema });
+```
+
+The rows are lost, so this only fits a table you can fill again yourself, such as a cache of
+server data. For a `sync.enabled` schema, dropping the table does not reset its sync state
+(queue, metadata and pull cursor).
 
 ## Bumping a schema version
 
