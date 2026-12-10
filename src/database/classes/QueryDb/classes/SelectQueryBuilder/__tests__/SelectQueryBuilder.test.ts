@@ -122,6 +122,139 @@ describe('SelectQueryBuilder — toSQL', () => {
   });
 });
 
+describe('SelectQueryBuilder — startAfter (keyset pagination)', () => {
+  /** A bridge that answers each statement, in order, with the given number of `users` rows. */
+  function makePagingBridge(...rowCounts: number[]) {
+    let nextId = 1;
+    const execute = jest.fn();
+    for (const count of rowCounts) {
+      execute.mockReturnValueOnce({
+        columns: ['id', 'name', 'age'],
+        rows: Array.from({ length: count }, () => [nextId, `user-${nextId}`, 20 + nextId++]),
+      } satisfies QueryResult);
+    }
+    execute.mockReturnValue({ columns: [], rows: [] } satisfies QueryResult);
+    return { execute } as unknown as SalveDatabase;
+  }
+
+  const statements = (bridge: SalveDatabase) => (bridge.execute as jest.Mock).mock.calls as Array<[string, unknown[]]>;
+
+  test('exposes the declared order, or undefined when there is none', () => {
+    const bridge = makeBridge();
+
+    expect(new SelectQueryBuilder(schema, bridge).ordering).toBeUndefined();
+    expect(new SelectQueryBuilder(schema, bridge).orderBy('age').ordering).toEqual({ column: 'age', direction: 'asc' });
+    expect(new SelectQueryBuilder(schema, bridge).orderBy('age', 'desc').ordering).toEqual({ column: 'age', direction: 'desc' });
+  });
+
+  test('the first page has no bound, but already breaks ties by primary key', () => {
+    const bridge = makePagingBridge(3);
+
+    new SelectQueryBuilder(schema, bridge).orderBy('age', 'desc').startAfter(undefined).limit(3).execute();
+
+    expect(statements(bridge)).toEqual([
+      ['SELECT * FROM "users" WHERE "deletedAt" IS NULL ORDER BY "age" DESC, "id" DESC LIMIT 3', []],
+    ]);
+  });
+
+  test('ordering by the primary key needs no tie-breaker', () => {
+    const bridge = makePagingBridge(3);
+
+    new SelectQueryBuilder(schema, bridge).orderBy('id', 'asc').startAfter({ id: 9 }).limit(3).execute();
+
+    expect(statements(bridge)).toEqual([
+      ['SELECT * FROM "users" WHERE "deletedAt" IS NULL AND "id" > ? ORDER BY "id" ASC LIMIT 3', [9]],
+    ]);
+  });
+
+  test('a full page takes one statement: the user condition first, then the bound, in parameter order', () => {
+    const bridge = makePagingBridge(3);
+
+    const rows = new SelectQueryBuilder(schema, bridge)
+      .where(gt('name', 'M'))
+      .orderBy('age', 'asc')
+      .startAfter({ id: 9, age: 30 })
+      .limit(3)
+      .execute();
+
+    expect(rows).toHaveLength(3);
+    expect(statements(bridge)).toEqual([
+      [
+        'SELECT * FROM "users" WHERE "deletedAt" IS NULL AND "name" > ? AND "age" >= ? AND ("age" > ? OR "id" > ?) ORDER BY "age" ASC, "id" ASC LIMIT 3',
+        ['M', 30, 30, 9],
+      ],
+    ]);
+  });
+
+  test('descending, a full page of values does not look at the NULLs yet', () => {
+    const bridge = makePagingBridge(3);
+
+    new SelectQueryBuilder(schema, bridge).orderBy('age', 'desc').startAfter({ id: 9, age: 30 }).limit(3).execute();
+
+    expect(statements(bridge)).toHaveLength(1);
+  });
+
+  test('descending, a short page of values is completed from the NULLs, asking only for what is missing', () => {
+    const bridge = makePagingBridge(1, 2);
+
+    const rows = new SelectQueryBuilder(schema, bridge).orderBy('age', 'desc').startAfter({ id: 9, age: 30 }).limit(3).execute();
+
+    expect(rows.map((row) => row.id)).toEqual([1, 2, 3]);
+    expect(statements(bridge)).toEqual([
+      ['SELECT * FROM "users" WHERE "deletedAt" IS NULL AND "age" <= ? AND ("age" < ? OR "id" < ?) ORDER BY "age" DESC, "id" DESC LIMIT 3', [30, 30, 9]],
+      ['SELECT * FROM "users" WHERE "deletedAt" IS NULL AND "age" IS NULL ORDER BY "age" DESC, "id" DESC LIMIT 2', []],
+    ]);
+  });
+
+  test('ascending from inside the NULLs: the remaining NULLs, then the values', () => {
+    const bridge = makePagingBridge(1, 2);
+
+    new SelectQueryBuilder(schema, bridge).orderBy('age', 'asc').startAfter({ id: 9, age: null }).limit(3).execute();
+
+    expect(statements(bridge)).toEqual([
+      ['SELECT * FROM "users" WHERE "deletedAt" IS NULL AND "age" IS NULL AND "id" > ? ORDER BY "age" ASC, "id" ASC LIMIT 3', [9]],
+      ['SELECT * FROM "users" WHERE "deletedAt" IS NULL AND "age" IS NOT NULL ORDER BY "age" ASC, "id" ASC LIMIT 2', []],
+    ]);
+  });
+
+  test('requires orderBy()', () => {
+    const bridge = makeBridge();
+
+    expect(() => new SelectQueryBuilder(schema, bridge).startAfter(undefined).limit(3).execute()).toThrow('startAfter() requires orderBy()');
+    expect(bridge.execute).not.toHaveBeenCalled();
+  });
+
+  test('cannot be combined with offset()', () => {
+    const bridge = makeBridge();
+
+    expect(() => new SelectQueryBuilder(schema, bridge).orderBy('age').offset(10).startAfter(undefined).execute())
+      .toThrow('startAfter() cannot be combined with offset()');
+    expect(bridge.execute).not.toHaveBeenCalled();
+  });
+
+  test('keeps the limit and index guardrails', () => {
+    const bridge = makeBridge();
+
+    expect(() => new SelectQueryBuilder(schema, bridge).orderBy('age').startAfter(undefined).limit(MAX_SYNC_PAGE_SIZE + 1).execute())
+      .toThrow(/MAX_SYNC_PAGE_SIZE/);
+    expect(() => new SelectQueryBuilder(schema, bridge).orderBy('active').startAfter(undefined).limit(3).execute()).toThrow(/index/i);
+    expect(bridge.execute).not.toHaveBeenCalled();
+  });
+
+  test('toSQL() refuses a query that may take two statements', () => {
+    expect(() => new SelectQueryBuilder(schema, makeBridge()).orderBy('age').startAfter(undefined).toSQL())
+      .toThrow('toSQL() cannot describe a startAfter() query');
+  });
+
+  test('without startAfter(), an ordered query is compiled exactly as before', () => {
+    const bridge = makeBridge();
+
+    new SelectQueryBuilder(schema, bridge).orderBy('age', 'desc').limit(3).execute();
+
+    expect(executedWith(bridge)[0]).toBe('SELECT * FROM "users" WHERE "deletedAt" IS NULL ORDER BY "age" DESC LIMIT 3');
+  });
+});
+
 describe('SelectQueryBuilder — sync execution guardrails', () => {
   test('defaults to MAX_SYNC_PAGE_SIZE when limit() was never called', () => {
     const bridge = makeBridge();
