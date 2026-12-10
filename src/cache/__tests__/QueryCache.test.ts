@@ -184,6 +184,84 @@ describe('QueryCache — per-table invalidation', () => {
   });
 });
 
+describe('QueryCache — a re-run only counts when the result changed', () => {
+  type User = { id: number, name: string };
+  const byId = (user: User) => user.id;
+
+  function watchUsers(initial: User[]) {
+    const { cache, fireNativeChange } = makeCache();
+    cache.subscribeNative();
+
+    const state = { rows: initial };
+    // A fresh object per row on every run, like a real read.
+    const queryFn = jest.fn(() => state.rows.map((user) => ({ ...user })));
+    const listener = jest.fn();
+    cache.subscribeToEntry({ key: 'users', tables: ['users'], queryFn, rowKey: byId, listener });
+
+    return { cache, fireNativeChange, state, queryFn, listener };
+  }
+
+  test('the same rows keep the entry, and nobody is notified', () => {
+    const { cache, fireNativeChange, queryFn, listener } = watchUsers([{ id: 1, name: 'Ana' }, { id: 2, name: 'Bia' }]);
+    const before = cache.getSnapshot('users');
+
+    fireNativeChange(['users']);
+    fireNativeChange(['users']);
+
+    expect(queryFn).toHaveBeenCalledTimes(3); // the query did run again, twice
+    expect(listener).not.toHaveBeenCalled();
+    expect(cache.getSnapshot('users')).toBe(before);
+  });
+
+  test('one changed row notifies once, and the other rows keep their objects', () => {
+    const { cache, fireNativeChange, state, listener } = watchUsers([{ id: 1, name: 'Ana' }, { id: 2, name: 'Bia' }]);
+    const before = cache.getSnapshot('users');
+    const [ana, bia] = before?.data as User[];
+
+    state.rows = [{ id: 1, name: 'Ana' }, { id: 2, name: 'Beatriz' }];
+    fireNativeChange(['users']);
+
+    const after = cache.getSnapshot('users');
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(after).not.toBe(before);
+    expect(after?.data).toEqual([{ id: 1, name: 'Ana' }, { id: 2, name: 'Beatriz' }]);
+    expect((after?.data as User[])[0]).toBe(ana);
+    expect((after?.data as User[])[1]).not.toBe(bia);
+  });
+
+  test('a row inserted ahead of the others leaves them with their objects', () => {
+    const { cache, fireNativeChange, state, listener } = watchUsers([{ id: 1, name: 'Ana' }, { id: 2, name: 'Bia' }]);
+    const [ana, bia] = cache.getSnapshot('users')?.data as User[];
+
+    state.rows = [{ id: 0, name: 'Zoe' }, { id: 1, name: 'Ana' }, { id: 2, name: 'Bia' }];
+    fireNativeChange(['users']);
+
+    const after = cache.getSnapshot('users')?.data as User[];
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(after).toHaveLength(3);
+    expect(after[1]).toBe(ana);
+    expect(after[2]).toBe(bia);
+  });
+
+  test('an error that appears, and one that clears, both notify although the rows are the same', () => {
+    const { cache, fireNativeChange, queryFn, listener } = watchUsers([{ id: 1, name: 'Ana' }]);
+    const rows = cache.getSnapshot('users')?.data;
+
+    queryFn.mockImplementationOnce(() => { throw new Error('read failed'); });
+    fireNativeChange(['users']);
+
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(cache.getSnapshot('users')?.error).toBeInstanceOf(Error);
+    expect(cache.getSnapshot('users')?.data).toBe(rows);
+
+    fireNativeChange(['users']);
+
+    expect(listener).toHaveBeenCalledTimes(2);
+    expect(cache.getSnapshot('users')?.error).toBeNull();
+    expect(cache.getSnapshot('users')?.data).toBe(rows);
+  });
+});
+
 describe('QueryCache — subscribeToEntry lifecycle', () => {
   const usersQuery = () => [{ id: 1 }];
   const subscribeToUsers = (cache: QueryCache, queryFn: () => unknown[] = usersQuery, listener: () => void = jest.fn()) =>

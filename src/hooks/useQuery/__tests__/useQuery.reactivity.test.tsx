@@ -254,3 +254,49 @@ describe('useQuery — subscription lifecycle', () => {
     expect(second.result.current.data).toEqual([{ id: 1, label: 'changed' }]);
   });
 });
+
+describe('useQuery — renders only when its own result changed', () => {
+  async function mountCounting() {
+    let renders = 0;
+    const hook = await renderHook(
+      () => {
+        renders++;
+        return useQuery({ schema, queryFn: (q: SelectQueryBuilder<AnySchema>) => q.limit(10) });
+      },
+      { wrapper: ReadyWrapper },
+    );
+    return { ...hook, renderCount: () => renders };
+  }
+
+  test('a write that the query does not return, and a rewrite with the same values, do not re-render', async () => {
+    serveItems([[1, 'a'], [2, 'b']]);
+    const { result, renderCount } = await mountCounting();
+    const rendersBefore = renderCount();
+    const dataBefore = result.current.data;
+
+    // The table changed, but the rows this query returns did not.
+    await act(async () => capturedNativeCallback?.(['items']));
+    serveItems([[1, 'a'], [2, 'b']]);
+    await act(async () => capturedNativeCallback?.(['items']));
+
+    expect(mockBridgeExecute).toHaveBeenCalledTimes(3); // both writes did re-run the query
+    expect(renderCount()).toBe(rendersBefore);
+    expect(result.current.data).toBe(dataBefore);
+  });
+
+  test('a changed row re-renders once, and the rows that did not change keep their objects', async () => {
+    serveItems([[1, 'a'], [2, 'b']]);
+    const { result, renderCount } = await mountCounting();
+    const rendersBefore = renderCount();
+    const [first, second] = result.current.data as Array<Record<string, unknown>>;
+
+    serveItems([[1, 'a'], [2, 'changed']]);
+    await act(async () => capturedNativeCallback?.(['items']));
+
+    const after = result.current.data as Array<Record<string, unknown>>;
+    expect(renderCount()).toBe(rendersBefore + 1);
+    expect(after).toEqual([{ id: 1, label: 'a' }, { id: 2, label: 'changed' }]);
+    expect(after[0]).toBe(first);
+    expect(after[1]).not.toBe(second);
+  });
+});

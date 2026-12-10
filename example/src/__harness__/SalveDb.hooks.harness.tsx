@@ -355,6 +355,66 @@ describe('useQuery — inside React.StrictMode', () => {
   });
 });
 
+/** Reports during render (not in an effect), so every render is counted, including one that changes nothing. */
+function RenderCountingProbe<TSchema extends AnySchema>({ schema, minId, onRender }: {
+  schema: TSchema;
+  minId: number;
+  onRender: (result: UseQueryResultOf<TSchema>) => void;
+}) {
+  const result = useQuery({
+    schema,
+    queryFn: (q) => q.where(gte('id', minId)).orderBy('id', 'asc').limit(50),
+  });
+  onRender(result);
+  return null;
+}
+
+describe('useQuery — renders only when its own result changed', () => {
+  it('a write outside the result and a rewrite with the same values do not re-render; unchanged rows keep their object', async () => {
+    const schema = {
+      name: uniqueName('hook_same_result'),
+      version: 1,
+      primaryKey: 'id',
+      columns: {
+        id: { type: 'integer' },
+        label: { type: 'text', nullable: true },
+      },
+    } satisfies AnySchema;
+    const config = { name: uniqueName('e2e_same_result_query') };
+
+    let renders = 0;
+    let latest: UseQueryResultOf<typeof schema> | undefined;
+
+    await render(
+      <SalveDbProvider config={config} schemas={[schema]}>
+        <RenderCountingProbe schema={schema} minId={10} onRender={(result) => { renders++; latest = result; }} />
+      </SalveDbProvider>
+    );
+
+    await waitFor(() => expect(latest?.data).toEqual([]));
+
+    Database.insert(schema).values({ id: 10, label: 'kept' }).execute();
+    await waitFor(() => expect(latest?.data).toEqual([{ ...row(10), label: 'kept' }]));
+
+    const rendersBefore = renders;
+    const keptRow = latest?.data?.[0];
+
+    // Neither write changes what the query returns: one row is below minId, the other is rewritten as it was.
+    Database.insert(schema).values({ id: 1, label: 'outside' }).execute();
+    Database.update(schema).set({ label: 'kept' }).where(eq('id', 10)).execute();
+    // This one does, and by the time it shows up the two notifications above have been handled.
+    Database.insert(schema).values({ id: 11, label: 'new' }).execute();
+
+    await waitFor(() => expect(latest?.data).toEqual([
+      { ...row(10), label: 'kept' },
+      { ...row(11), label: 'new' },
+    ]));
+
+    expect(renders).toBe(rendersBefore + 1);
+    expect(latest?.data?.[0]).toBe(keptRow);
+  });
+});
+
 function UnindexedWhereProbe<TSchema extends AnySchema>({ schema, onResult }: {
   schema: TSchema;
   onResult: (result: UseQueryResultOf<TSchema>) => void;

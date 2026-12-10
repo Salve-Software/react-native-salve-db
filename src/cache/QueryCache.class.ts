@@ -5,6 +5,7 @@ import type {
   ISubscribeToEntryProps,
 } from "./types";
 import { ENTRY_GC_DELAY_MS } from "./constants";
+import { shareRows } from "./library";
 
 /**
  * Module-level singleton backing `useQuery`. Caches the last result per query
@@ -17,6 +18,11 @@ import { ENTRY_GC_DELAY_MS } from "./constants";
  * with a new reference (see `_runQuery`) — `useSyncExternalStore` compares
  * `getSnapshot()` results with `Object.is`, so mutating a cached entry in
  * place would never be seen as a change and the UI would silently go stale.
+ *
+ * The reverse also holds: a re-run that returns the same rows keeps the entry
+ * it had, and nobody is notified. A write to a table only re-renders the
+ * components whose result it actually changed, and inside a changed result
+ * the rows that stayed the same keep their objects (see `shareRows`).
  *
  * An entry is only kept fresh while it has listeners. Without any, it is
  * dropped by the first write to one of its tables, or after
@@ -75,14 +81,16 @@ export class QueryCache {
       key,
       tables,
       queryFn,
+      rowKey,
     } = props;
     const existing = this._entries.get(key) as ICacheEntry<T> | undefined;
     if (existing) {
       existing.queryFn = queryFn;
+      existing.rowKey = rowKey;
       return existing;
     }
 
-    const entry = this._runQuery({ tables, queryFn, listeners: new Set(), previousData: null });
+    const entry = this._runQuery({ tables, queryFn, rowKey, listeners: new Set(), previousData: null });
     this._entries.set(key, entry as ICacheEntry<unknown>);
     // Nobody listens yet: the caller may be a render that never commits.
     this._scheduleGc(key);
@@ -95,9 +103,10 @@ export class QueryCache {
       key,
       tables,
       queryFn,
+      rowKey,
       listener,
     } = props;
-    const { listeners } = this.getOrCreateEntry({ key, tables, queryFn });
+    const { listeners } = this.getOrCreateEntry({ key, tables, queryFn, rowKey });
 
     listeners.add(listener);
     this._cancelGc(key);
@@ -130,9 +139,13 @@ export class QueryCache {
       const next = this._runQuery({
         tables: entry.tables,
         queryFn: entry.queryFn,
+        rowKey: entry.rowKey,
         listeners: entry.listeners,
         previousData: entry.data,
       });
+      // Same rows and same error: the write didn't concern this query, so its subscribers don't hear about it.
+      if (next.data === entry.data && next.error === entry.error) continue;
+
       this._entries.set(key, next as ICacheEntry<unknown>);
       next.listeners.forEach((listener) => listener());
     }
@@ -169,13 +182,14 @@ export class QueryCache {
     const {
       listeners,
       queryFn,
+      rowKey,
       tables,
       previousData,
     } = props;
     try {
-      return { data: queryFn(), error: null, tables, queryFn, listeners };
+      return { data: shareRows(previousData, queryFn(), rowKey), error: null, tables, queryFn, rowKey, listeners };
     } catch (error) {
-      return { data: previousData, error, tables, queryFn, listeners };
+      return { data: previousData, error, tables, queryFn, rowKey, listeners };
     }
   }
 }

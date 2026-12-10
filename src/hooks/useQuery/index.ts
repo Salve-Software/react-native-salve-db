@@ -39,6 +39,10 @@ const compile = <TSchema extends AnySchema>(
  *
  * The cache entry is keyed by the compiled query (SQL and parameters), so two
  * components only share a result when they run the same query.
+ *
+ * A write that leaves the result as it was doesn't re-render, and `data` then
+ * keeps its identity. When the result does change, the rows that didn't keep
+ * their objects, so a memoized list item only re-renders for its own row.
  */
 export const useQuery = <TSchema extends AnySchema>(props: IUseQueryProps<TSchema>): IUseQueryResult<InferSelectModel<TSchema>> => {
   const {
@@ -57,15 +61,21 @@ export const useQuery = <TSchema extends AnySchema>(props: IUseQueryProps<TSchem
   // Every query that compiles to `key` is the same query, so the first one seen can serve the key for good.
   const run = useMemo(() => compiled.run, [key]);
 
+  // Lets the cache hand back the same object for a row that a re-run left unchanged.
+  const { primaryKey } = schema;
+  const rowKey = useCallback((row: InferSelectModel<TSchema>) => {
+    return (row as Record<string, unknown>)[primaryKey as string];
+  }, [primaryKey]);
+
   // Reading during render keeps the rows available on the first render; the cache drops the entry if no subscriber follows.
   if (key !== null && run !== null) {
-    queryCache.getOrCreateEntry({ key, tables: [table], queryFn: run });
+    queryCache.getOrCreateEntry({ key, tables: [table], queryFn: run, rowKey });
   }
 
   const subscribe = useCallback((onStoreChange: () => void) => {
     if (key === null || run === null) return () => { };
-    return queryCache.subscribeToEntry({ key, tables: [table], queryFn: run, listener: onStoreChange });
-  }, [key, run, table]);
+    return queryCache.subscribeToEntry({ key, tables: [table], queryFn: run, rowKey, listener: onStoreChange });
+  }, [key, run, rowKey, table]);
 
   const getSnapshot = useCallback(() => {
     return key === null ? undefined : queryCache.getSnapshot(key);
