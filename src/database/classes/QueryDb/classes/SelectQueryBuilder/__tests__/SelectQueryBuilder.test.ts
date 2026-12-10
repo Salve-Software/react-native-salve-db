@@ -122,6 +122,135 @@ describe('SelectQueryBuilder — toSQL', () => {
   });
 });
 
+describe('SelectQueryBuilder — columns (projection)', () => {
+  // `satisfies`, not `: AnySchema`: the literal column shape is what the row type is inferred from.
+  const typedSchema = {
+    name: 'users',
+    version: 1,
+    primaryKey: 'id',
+    columns: {
+      id:     { type: 'integer' },
+      name:   { type: 'text' },
+      active: { type: 'boolean' },
+      age:    { type: 'integer', nullable: true },
+    },
+    indexes: [{ name: 'idx_age', columns: ['age'] }],
+  } satisfies AnySchema;
+
+  test('reads only the listed columns, in the listed order', () => {
+    const bridge = makeBridge();
+    new SelectQueryBuilder(schema, bridge).columns(['name', 'id']).limit(10).execute();
+
+    expect(executedWith(bridge)[0]).toBe('SELECT "name", "id" FROM "users" WHERE "deletedAt" IS NULL LIMIT 10');
+  });
+
+  test('combines with where, orderBy, limit and offset, which may use columns that are not read', () => {
+    const bridge = makeBridge();
+    new SelectQueryBuilder(schema, bridge).columns(['id']).where(eq('age', 30)).orderBy('name', 'desc').limit(5).offset(10).execute();
+
+    expect(executedWith(bridge)).toEqual([
+      'SELECT "id" FROM "users" WHERE "deletedAt" IS NULL AND "age" = ? ORDER BY "name" DESC LIMIT 5 OFFSET 10',
+      [30],
+    ]);
+  });
+
+  test('a column listed twice is read once, and the last columns() call wins', () => {
+    const bridge = makeBridge();
+    new SelectQueryBuilder(schema, bridge).columns(['id']).columns(['name', 'age', 'name']).limit(1).execute();
+
+    expect(executedWith(bridge)[0]).toBe('SELECT "name", "age" FROM "users" WHERE "deletedAt" IS NULL LIMIT 1');
+  });
+
+  test('the injected deletedAt column can be read too', () => {
+    const bridge = makeBridge();
+    new SelectQueryBuilder(schema, bridge).columns(['id', 'deletedAt']).limit(1).execute();
+
+    expect(executedWith(bridge)[0]).toBe('SELECT "id", "deletedAt" FROM "users" WHERE "deletedAt" IS NULL LIMIT 1');
+  });
+
+  test('toSQL() reflects the projection, so two projections are two different queries', () => {
+    const bridge = makeBridge();
+    const narrow = new SelectQueryBuilder(schema, bridge).columns(['id']).limit(1).toSQL();
+    const wide = new SelectQueryBuilder(schema, bridge).limit(1).toSQL();
+
+    expect(narrow.sql).toBe('SELECT "id" FROM "users" WHERE "deletedAt" IS NULL LIMIT 1');
+    expect(narrow.sql).not.toBe(wide.sql);
+  });
+
+  test('rows hold exactly the columns read, with booleans still converted', () => {
+    const bridge = makeBridge({ columns: ['id', 'active'], rows: [[1, 1], [2, 0]] });
+
+    const rows = new SelectQueryBuilder(typedSchema, bridge).columns(['id', 'active']).limit(10).execute();
+
+    expect(rows).toEqual([{ id: 1, active: true }, { id: 2, active: false }]);
+  });
+
+  test('the row type is narrowed to the columns read', () => {
+    const bridge = makeBridge({ columns: ['id', 'name'], rows: [[1, 'Ana']] });
+
+    const [row] = new SelectQueryBuilder(typedSchema, bridge).columns(['id', 'name']).limit(1).execute();
+    const id: number | undefined = row?.id;
+    const name: string | undefined = row?.name;
+    // @ts-expect-error `active` was not read, so it is not on the row.
+    const active = row?.active;
+
+    expect({ id, name, active }).toEqual({ id: 1, name: 'Ana', active: undefined });
+  });
+
+  test('without columns(), the row type still has every column', () => {
+    const bridge = makeBridge({ columns: ['id', 'name', 'active', 'age'], rows: [[1, 'Ana', 1, null]] });
+
+    const [row] = new SelectQueryBuilder(typedSchema, bridge).limit(1).execute();
+    const active: boolean | undefined = row?.active;
+    const age: number | null | undefined = row?.age;
+
+    expect({ active, age }).toEqual({ active: true, age: null });
+  });
+
+  test('rejects a column the schema does not have', () => {
+    const bridge = makeBridge();
+
+    expect(() => new SelectQueryBuilder(schema, bridge).columns(['id', 'nope' as never]).limit(1).execute())
+      .toThrow('columns(): "nope" is not a column of schema "users".');
+    expect(bridge.execute).not.toHaveBeenCalled();
+  });
+
+  test('rejects an empty list', () => {
+    const bridge = makeBridge();
+
+    expect(() => new SelectQueryBuilder(schema, bridge).columns([]).limit(1).execute()).toThrow('columns() needs at least one column.');
+    expect(bridge.execute).not.toHaveBeenCalled();
+  });
+
+  test('a keyset page also reads the primary key and the ordered column it is located by', () => {
+    const bridge = makeBridge();
+    new SelectQueryBuilder(schema, bridge).columns(['name']).orderBy('age', 'desc').startAfter(undefined).limit(3).execute();
+
+    expect(executedWith(bridge)[0]).toBe(
+      'SELECT "name", "id", "age" FROM "users" WHERE "deletedAt" IS NULL ORDER BY "age" DESC, "id" DESC LIMIT 3',
+    );
+  });
+
+  test('a keyset page that already reads them does not list them twice', () => {
+    const bridge = makeBridge();
+    new SelectQueryBuilder(schema, bridge).columns(['id', 'age', 'name']).orderBy('age').startAfter(undefined).limit(3).execute();
+
+    expect(executedWith(bridge)[0]).toBe(
+      'SELECT "id", "age", "name" FROM "users" WHERE "deletedAt" IS NULL ORDER BY "age" ASC, "id" ASC LIMIT 3',
+    );
+  });
+});
+
+describe('SelectQueryBuilder — reserved column', () => {
+  test('a schema that declares deletedAt is rejected before anything runs', () => {
+    const bridge = makeBridge();
+    const invalid: AnySchema = { ...schema, columns: { ...schema.columns, deletedAt: { type: 'datetime', nullable: true } } };
+
+    expect(() => new SelectQueryBuilder(invalid, bridge).limit(1).execute()).toThrow("'deletedAt' is a reserved column managed by SalveDb");
+    expect(bridge.execute).not.toHaveBeenCalled();
+  });
+});
+
 describe('SelectQueryBuilder — startAfter (keyset pagination)', () => {
   /** A bridge that answers each statement, in order, with the given number of `users` rows. */
   function makePagingBridge(...rowCounts: number[]) {

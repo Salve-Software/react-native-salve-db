@@ -17,11 +17,11 @@ type CompiledQuery<TRow> =
 const NOT_COMPILED: CompiledQuery<never> = { key: null, run: null, error: null };
 
 /** Builds the query and its cache key without running it, so it is cheap enough for every render. */
-const compile = <TSchema extends AnySchema>(
+const compile = <TSchema extends AnySchema, TRow>(
   schema: TSchema,
-  queryFn: IUseQueryProps<TSchema>['queryFn'],
+  queryFn: IUseQueryProps<TSchema, TRow>['queryFn'],
   depsKey: string,
-): CompiledQuery<InferSelectModel<TSchema>> => {
+): CompiledQuery<TRow> => {
   try {
     const query = queryFn(Database.select(schema));
     const { sql, params } = query.toSQL();
@@ -44,7 +44,9 @@ const compile = <TSchema extends AnySchema>(
  * keeps its identity. When the result does change, the rows that didn't keep
  * their objects, so a memoized list item only re-renders for its own row.
  */
-export const useQuery = <TSchema extends AnySchema>(props: IUseQueryProps<TSchema>): IUseQueryResult<InferSelectModel<TSchema>> => {
+export const useQuery = <TSchema extends AnySchema, TRow = InferSelectModel<TSchema>>(
+  props: IUseQueryProps<TSchema, TRow>,
+): IUseQueryResult<TRow> => {
   const {
     schema,
     queryFn,
@@ -63,7 +65,7 @@ export const useQuery = <TSchema extends AnySchema>(props: IUseQueryProps<TSchem
 
   // Lets the cache hand back the same object for a row that a re-run left unchanged.
   const { primaryKey } = schema;
-  const rowKey = useCallback((row: InferSelectModel<TSchema>) => {
+  const rowKey = useCallback((row: TRow) => {
     return (row as Record<string, unknown>)[primaryKey as string];
   }, [primaryKey]);
 
@@ -91,7 +93,7 @@ export const useQuery = <TSchema extends AnySchema>(props: IUseQueryProps<TSchem
   }, [isReady, isSyncEnabled, table, key]);
 
   return {
-    data: (entry?.data as InferSelectModel<TSchema>[] | null) ?? null,
+    data: (entry?.data as TRow[] | null) ?? null,
     error: dbError ?? compiled.error ?? entry?.error ?? null,
     isLoading: dbLoading || (key !== null && entry === undefined),
   };

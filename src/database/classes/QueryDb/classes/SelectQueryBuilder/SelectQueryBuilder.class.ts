@@ -6,12 +6,21 @@ import type { AnySchema } from '../../../../../types';
 import type { ICompiledQuery, ISelectQueryBuilder } from '../../types';
 import type { InferSelectModel } from './types';
 import type { ISeekRange } from '../../library';
-import { assertIndexedColumns, collectConditionColumns, compileCondition, compileSeekRanges, withReservedColumns } from '../../library';
+import {
+  assertIndexedColumns,
+  assertNoReservedColumns,
+  booleanColumnsOf,
+  collectConditionColumns,
+  compileCondition,
+  compileSeekRanges,
+  mapQueryResultToRows,
+} from '../../library';
 import { MAX_SYNC_PAGE_SIZE } from '../../constants';
 
-export class SelectQueryBuilder<TSchema extends AnySchema>
-  implements ISelectQueryBuilder<TSchema>
+export class SelectQueryBuilder<TSchema extends AnySchema, TRow = InferSelectModel<TSchema>>
+  implements ISelectQueryBuilder<TSchema, TRow>
 {
+  private _columns?: string[];
   private _condition?: Condition;
   private _orderByColumn?: string;
   private _orderByDir: 'asc' | 'desc' = 'asc';
@@ -23,6 +32,13 @@ export class SelectQueryBuilder<TSchema extends AnySchema>
     private readonly _schema: TSchema,
     private readonly _bridge: SalveDatabase,
   ) { }
+
+  columns<TColumn extends keyof InferSelectModel<TSchema>>(
+    columns: readonly TColumn[],
+  ): SelectQueryBuilder<TSchema, Pick<InferSelectModel<TSchema>, TColumn>> {
+    this._columns = [...new Set(columns as readonly string[])];
+    return this as unknown as SelectQueryBuilder<TSchema, Pick<InferSelectModel<TSchema>, TColumn>>;
+  }
 
   where(condition: Condition): this {
     this._condition = condition;
@@ -70,7 +86,7 @@ export class SelectQueryBuilder<TSchema extends AnySchema>
     return this._compile(this._validatedLimit());
   }
 
-  execute(): InferSelectModel<TSchema>[] {
+  execute(): TRow[] {
     if (this._seek === undefined) return this._run(this.toSQL());
 
     const limit = this._validatedLimit();
@@ -93,7 +109,7 @@ export class SelectQueryBuilder<TSchema extends AnySchema>
     });
 
     // The next range only holds rows that sort after every row of the one before it.
-    const rows: InferSelectModel<TSchema>[] = [];
+    const rows: TRow[] = [];
     for (const range of ranges) {
       if (rows.length === limit) break;
       rows.push(...this._run(this._compile(limit - rows.length, range)));
@@ -113,13 +129,15 @@ export class SelectQueryBuilder<TSchema extends AnySchema>
   }
 
   private _compile(limit: number, seekRange?: ISeekRange): ICompiledQuery {
+    assertNoReservedColumns(this._schema);
+
     const columnsNeedingIndex: string[] = [];
     if (this._orderByColumn) columnsNeedingIndex.push(this._orderByColumn);
     if (this._condition) columnsNeedingIndex.push(...collectConditionColumns(this._condition as unknown as ConditionNode));
     assertIndexedColumns(this._schema, columnsNeedingIndex);
 
     const params: SqlValue[] = [];
-    let sql = `SELECT * FROM "${this._schema.name}"`;
+    let sql = `SELECT ${this._compileProjection()} FROM "${this._schema.name}"`;
 
     const where = ['"deletedAt" IS NULL'];
     if (this._condition) where.push(compileCondition(this._condition as unknown as ConditionNode, params));
@@ -147,23 +165,31 @@ export class SelectQueryBuilder<TSchema extends AnySchema>
     return { sql, params };
   }
 
-  private _run(query: ICompiledQuery): InferSelectModel<TSchema>[] {
+  private _compileProjection(): string {
+    if (this._columns === undefined) return '*';
+    if (this._columns.length === 0) {
+      throw new Error('columns() needs at least one column.');
+    }
+
+    const selected = [...this._columns];
+    for (const column of selected) {
+      if (column !== 'deletedAt' && !(column in this._schema.columns)) {
+        throw new Error(`columns(): "${column}" is not a column of schema "${this._schema.name}".`);
+      }
+    }
+
+    // A keyset page is located by these two, so they are read even when the caller left them out.
+    if (this._seek !== undefined) {
+      for (const required of [String(this._schema.primaryKey), this._orderByColumn]) {
+        if (required !== undefined && !selected.includes(required)) selected.push(required);
+      }
+    }
+
+    return selected.map((column) => `"${column}"`).join(', ');
+  }
+
+  private _run(query: ICompiledQuery): TRow[] {
     const result = this._bridge.execute(query.sql, query.params);
-    const schema = withReservedColumns(this._schema);
-
-    return result.rows.map((row) => {
-      const obj: Record<string, unknown> = {};
-
-      result.columns.forEach((col, i) => {
-        const colDef = schema.columns[col]
-        let value: unknown = row[i]
-        if (colDef?.type === 'boolean' && typeof value === 'number') {
-          value = value !== 0
-        }
-        obj[col] = value
-      });
-
-      return obj as InferSelectModel<TSchema>;
-    })
+    return mapQueryResultToRows(result, booleanColumnsOf(this._schema)) as TRow[];
   }
 }

@@ -18,9 +18,9 @@ type Compiled =
 const NOT_COMPILED: Compiled = { key: null, error: null };
 
 /** The key of one page of the query: it changes with the query itself, its page size and `deps`. */
-const compile = <TSchema extends AnySchema>(
+const compile = <TSchema extends AnySchema, TRow>(
   schema: TSchema,
-  queryFn: IUseInfiniteQueryProps<TSchema>['queryFn'],
+  queryFn: IUseInfiniteQueryProps<TSchema, TRow>['queryFn'],
   pageSize: number,
   depsKey: string,
 ): Compiled => {
@@ -43,9 +43,9 @@ const compile = <TSchema extends AnySchema>(
  * last loaded row), so a deep page costs the same as the first; one without
  * is paged by offset.
  */
-export const useInfiniteQuery = <TSchema extends AnySchema>(
-  props: IUseInfiniteQueryProps<TSchema>,
-): IUseInfiniteQueryResult<Row<TSchema>> => {
+export const useInfiniteQuery = <TSchema extends AnySchema, TRow = Row<TSchema>>(
+  props: IUseInfiniteQueryProps<TSchema, TRow>,
+): IUseInfiniteQueryResult<TRow> => {
   const { schema, queryFn, pageSize, deps = [] } = props;
 
   const { isReady, isLoading: dbLoading, error: dbError } = useDatabaseReady();
@@ -58,12 +58,12 @@ export const useInfiniteQuery = <TSchema extends AnySchema>(
   const latest = useRef({ schema, queryFn, pageSize });
   latest.current = { schema, queryFn, pageSize };
 
-  const [state, setState] = useState<IState<TSchema>>({ key: NO_KEY, rows: [], hasNextPage: true, error: null });
+  const [state, setState] = useState<IState<TRow>>({ key: NO_KEY, rows: [], hasNextPage: true, error: null });
 
   // Updated synchronously, so two fetchNextPage() calls in the same tick continue from each other.
-  const windowRef = useRef<IWindow<TSchema>>({ key: NO_KEY, rows: [], hasNextPage: true, error: null, pageCount: 0 });
+  const windowRef = useRef<IWindow<TRow>>({ key: NO_KEY, rows: [], hasNextPage: true, error: null, pageCount: 0 });
 
-  const commit = useCallback((next: IWindow<TSchema>) => {
+  const commit = useCallback((next: IWindow<TRow>) => {
     const previous = windowRef.current;
     windowRef.current = next;
 
@@ -78,7 +78,7 @@ export const useInfiniteQuery = <TSchema extends AnySchema>(
   }, []);
 
   /** Reads up to `limit` rows that follow the `loaded` ones. */
-  const readAfter = useCallback((loaded: Row<TSchema>[], limit: number): Row<TSchema>[] => {
+  const readAfter = useCallback((loaded: TRow[], limit: number): TRow[] => {
     const { schema, queryFn } = latest.current;
     const query = queryFn(Database.select(schema));
 
@@ -87,8 +87,8 @@ export const useInfiniteQuery = <TSchema extends AnySchema>(
   }, []);
 
   /** Reads the first `rowCount` rows, in as many statements as the per-read cap asks for. */
-  const readWindow = useCallback((rowCount: number): Row<TSchema>[] => {
-    const rows: Row<TSchema>[] = [];
+  const readWindow = useCallback((rowCount: number): TRow[] => {
+    const rows: TRow[] = [];
     while (rows.length < rowCount) {
       const limit = Math.min(rowCount - rows.length, MAX_SYNC_PAGE_SIZE);
       const chunk = readAfter(rows, limit);
