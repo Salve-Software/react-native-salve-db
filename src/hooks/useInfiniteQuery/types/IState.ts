@@ -3,7 +3,8 @@ import type { Row } from './Row';
 
 export interface IState<TSchema extends AnySchema> {
   key: string;
-  pages: Row<TSchema>[][];
+  /** Every loaded row, in query order. */
+  rows: Row<TSchema>[];
   hasNextPage: boolean;
   error: unknown;
 }

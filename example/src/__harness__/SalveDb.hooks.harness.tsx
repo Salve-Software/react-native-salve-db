@@ -530,14 +530,14 @@ describe('useInfiniteQuery — paginated loading through the full native bridge'
     expect(latest?.hasNextPage).toBe(false);
   });
 
-  it('a write to the table resets pagination back to page 0', async () => {
+  it('a write keeps the loaded pages: the window is read again in place', async () => {
     const schema = {
-      name: uniqueName('infinite_reset'),
+      name: uniqueName('infinite_window'),
       version: 1,
       primaryKey: 'id',
       columns: { id: { type: 'integer' } },
     } satisfies AnySchema;
-    const config = { name: uniqueName('e2e_infinite_reset') };
+    const config = { name: uniqueName('e2e_infinite_window') };
 
     let latest: UseInfiniteQueryResultOf<typeof schema> | undefined;
 
@@ -556,12 +556,119 @@ describe('useInfiniteQuery — paginated loading through the full native bridge'
     await waitFor(() => expect(latest?.data).toEqual([row(1), row(2)]));
     latest?.fetchNextPage();
     await waitFor(() => expect(latest?.data).toEqual([row(1), row(2), row(3)]));
+    expect(latest?.hasNextPage).toBe(false);
 
     Database.insert(schema).values({ id: 4 }).execute();
 
-    // A write resets pagination to page 0 — row 4 exists now, but only the
-    // first page is visible again until fetchNextPage() runs.
-    await waitFor(() => expect(latest?.data).toEqual([row(1), row(2)]));
+    // Two pages were asked for, so the new row completes the second one instead of collapsing the list to the first.
+    await waitFor(() => expect(latest?.data).toEqual([row(1), row(2), row(3), row(4)]));
     expect(latest?.hasNextPage).toBe(true);
   });
+
+  it('three pages loaded, then a row of the first page changes: still three pages, and only that row is a new object', async () => {
+    const schema = {
+      name: uniqueName('infinite_update'),
+      version: 1,
+      primaryKey: 'id',
+      columns: {
+        id: { type: 'integer' },
+        label: { type: 'text', nullable: true },
+      },
+    } satisfies AnySchema;
+    const config = { name: uniqueName('e2e_infinite_update') };
+
+    let latest: UseInfiniteQueryResultOf<typeof schema> | undefined;
+
+    await render(
+      <SalveDbProvider config={config} schemas={[schema]}>
+        <InfiniteQueryProbe schema={schema} pageSize={2} onResult={(result) => { latest = result; }} />
+      </SalveDbProvider>
+    );
+
+    await waitFor(() => expect(latest?.data).toEqual([]));
+
+    for (let id = 1; id <= 7; id++) {
+      Database.insert(schema).values({ id, label: `row ${id}` }).execute();
+    }
+    await waitFor(() => expect(latest?.data).toHaveLength(2));
+    latest?.fetchNextPage();
+    await waitFor(() => expect(latest?.data).toHaveLength(4));
+    latest?.fetchNextPage();
+    await waitFor(() => expect(latest?.data).toHaveLength(6));
+
+    const before = latest?.data ?? [];
+
+    Database.update(schema).set({ label: 'changed' }).where(eq('id', 2)).execute();
+
+    await waitFor(() => expect(latest?.data?.[1]).toEqual({ ...row(2), label: 'changed' }));
+    const after = latest?.data ?? [];
+    expect(after.map((item) => item.id)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(latest?.hasNextPage).toBe(true);
+    for (const index of [0, 2, 3, 4, 5]) {
+      expect(after[index]).toBe(before[index]);
+    }
+  });
+});
+
+function OrderedInfiniteQueryProbe<TSchema extends AnySchema>({ schema, direction, onResult }: {
+  schema: TSchema;
+  direction: 'asc' | 'desc';
+  onResult: (result: UseInfiniteQueryResultOf<TSchema>) => void;
+}) {
+  const result = useInfiniteQuery({ schema, queryFn: (q) => q.orderBy('score' as never, direction), pageSize: 3 });
+  useEffect(() => onResult(result));
+  return null;
+}
+
+describe('useInfiniteQuery — keyset pages on a column with ties and NULLs', () => {
+  for (const direction of ['asc', 'desc'] as const) {
+    it(`walks every row exactly once, in ${direction}ending order`, async () => {
+      const schema = {
+        name: uniqueName(`infinite_keyset_${direction}`),
+        version: 1,
+        primaryKey: 'id',
+        columns: {
+          id: { type: 'integer' },
+          score: { type: 'integer', nullable: true },
+        },
+        indexes: [{ name: uniqueName('idx_keyset_score'), columns: ['score'] }],
+      } satisfies AnySchema;
+      const config = { name: uniqueName(`e2e_infinite_keyset_${direction}`) };
+
+      let latest: UseInfiniteQueryResultOf<typeof schema> | undefined;
+
+      await render(
+        <SalveDbProvider config={config} schemas={[schema]}>
+          <OrderedInfiniteQueryProbe schema={schema} direction={direction} onResult={(result) => { latest = result; }} />
+        </SalveDbProvider>
+      );
+      await waitFor(() => expect(latest?.data).toEqual([]));
+
+      // Ties on every score, and NULLs, so page boundaries fall inside both.
+      const scores = [null, 1, 2, 2, null, 3, 1, 2, null, 3];
+      Database.transaction((tx) => {
+        for (let id = 1; id <= 23; id++) {
+          const score = scores[id % scores.length];
+          // A nullable column is left out to store NULL.
+          tx.insert(schema).values(typeof score === 'number' ? { id, score } : { id }).execute();
+        }
+      });
+
+      const expected = (Database.execute(
+        `SELECT "id" FROM "${schema.name}" WHERE "deletedAt" IS NULL ORDER BY "score" ${direction}, "id" ${direction}`
+      ) as { id: number }[]).map((item) => item.id);
+      expect(expected).toHaveLength(23);
+
+      await waitFor(() => expect(latest?.data).toHaveLength(3));
+      while (latest?.hasNextPage === true) {
+        const loaded = latest.data?.length ?? 0;
+        latest.fetchNextPage();
+        await waitFor(() => expect((latest?.data?.length ?? 0) > loaded || latest?.hasNextPage === false).toBe(true));
+      }
+
+      expect(latest?.data?.map((item) => item.id)).toEqual(expected);
+      // 23 rows in pages of 3: the last page is short, so the list knows it is over.
+      expect(latest?.hasNextPage).toBe(false);
+    });
+  }
 });
