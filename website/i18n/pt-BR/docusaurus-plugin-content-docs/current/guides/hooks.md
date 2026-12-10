@@ -44,6 +44,12 @@ que continuaram iguais mantêm seus objetos (elas são casadas pela chave
 primária), então um item de lista envolvido em `React.memo` só re-renderiza
 para a própria linha.
 
+As atualizações passam por um throttle: a primeira escrita atualiza a query
+na hora, e as escritas que chegam dentro dos próximos `liveQueryThrottleMs`
+(um frame por padrão, veja
+[`Database.configure`](../api-reference/database.md#databaseconfigureprops-iconfigureprops-void))
+viram uma única atualização.
+
 `data` é `null` até que o primeiro resultado chegue; `isLoading` é `true`
 enquanto o `SalveDbProvider` ainda está inicializando (`useDatabaseReady`) ou
 enquanto esta query específica ainda não produziu um resultado; `error`

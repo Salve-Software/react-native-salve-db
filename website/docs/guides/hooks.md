@@ -38,6 +38,11 @@ changed: a write that doesn't touch the rows the query returns leaves `data` as 
 array. When the result does change, the rows that stayed the same keep their objects (they are
 matched by primary key), so a list item wrapped in `React.memo` only re-renders for its own row.
 
+Refreshes are throttled: the first write refreshes the query right away, and the writes that
+land within the next `liveQueryThrottleMs` (one frame by default, see
+[`Database.configure`](../api-reference/database.md#databaseconfigureprops-iconfigureprops-void))
+are folded into a single refresh.
+
 `data` is `null` until the first result lands; `isLoading` is `true` while
 `SalveDbProvider` is still booting (`useDatabaseReady`) or while this specific
 query hasn't produced a result yet; `error` surfaces either a provider boot
