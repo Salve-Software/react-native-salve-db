@@ -27,8 +27,21 @@ function useQuery<TSchema extends AnySchema>(props: {
   against this table re-runs `queryFn` and re-renders.
 - `queryFn` — receives a `select` query builder already scoped to `schema`; apply
   `where`/`orderBy`/`limit`/`offset` here. See the [Query Builder](../guides/query-builder.md) guide.
-- `deps` — extra reactive inputs (JSON-serializable) beyond `schema`, e.g. a search term.
-  Changing `deps` re-runs the query the same way a table write does.
+- `deps` — optional. The cache follows the query itself: `queryFn` is compiled on every
+  render (without running it) and the result is cached by its SQL and parameters, so a value
+  used in `where`/`limit`/`offset`, e.g. a search term, switches to the new query on its own.
+  Pass `deps` (JSON-serializable) only for an input that must re-run the query without
+  changing its SQL or parameters.
+
+A write to the table re-runs the query, but the component only re-renders when the result
+changed: a write that doesn't touch the rows the query returns leaves `data` as the very same
+array. When the result does change, the rows that stayed the same keep their objects (they are
+matched by primary key), so a list item wrapped in `React.memo` only re-renders for its own row.
+
+Refreshes are throttled: the first write refreshes the query right away, and the writes that
+land within the next `liveQueryThrottleMs` (one frame by default, see
+[`Database.configure`](../api-reference/database.md#databaseconfigureprops-iconfigureprops-void))
+are folded into a single refresh.
 
 `data` is `null` until the first result lands; `isLoading` is `true` while
 `SalveDbProvider` is still booting (`useDatabaseReady`) or while this specific
@@ -49,7 +62,6 @@ function UserList({ search }: { search: string }) {
   const { data, isLoading, error } = useQuery({
     schema: UserSchema,
     queryFn: (q) => q.where(eq('name', search)).orderBy('updatedAt', 'desc').limit(50),
-    deps: [search],
   });
 
   if (isLoading) return <LoadingSpinner />;
@@ -92,13 +104,24 @@ Same live-table semantics as `useQuery`, plus pagination:
   yourself, the hook manages paging and forwards `pageSize` internally.
 - `fetchNextPage()` loads the next page and appends it to `data` (a no-op once
   `hasNextPage` is `false`).
-- `data` is every loaded page flattened into a single array, in fetch order.
+- `data` is every loaded row, in query order.
 
-**Any write to `schema`'s table resets pagination back to page 0** and
-refetches from the start — this hook is not a scroll-preserving "insert at
-the top" feed. A background sync pull landing mid-scroll, or another screen
-inserting a row, collapses accumulated pages and starts over, trading scroll
-position for guaranteed on-disk consistency.
+**A write to `schema`'s table keeps the pages you loaded.** The hook reads the
+loaded rows again, in place: a background sync pull landing mid-scroll, or
+another screen changing a row, updates the list without collapsing it back to
+the first page. As in `useQuery`, a write that changes none of the loaded rows
+doesn't re-render, and a row that did not change keeps its object, so a
+memoized list item only re-renders for its own row. A row inserted ahead of
+the loaded ones moves into the window, which keeps its size.
+
+**Give the query an `orderBy`.** The next page is then read from the last
+loaded row on (keyset pagination), so page 50 costs the same as page 2 and a
+row inserted meanwhile can't shift it; rows that tie on the ordered column are
+ordered by primary key. Without an `orderBy` the hook falls back to `OFFSET`,
+which gets slower the deeper the list goes.
+
+`deps` is optional, as in `useQuery`: the pagination already restarts when the
+query itself changes, e.g. a filter value used in `where`.
 
 ```tsx
 import { useInfiniteQuery } from '@salve-software/react-native-salve-db';

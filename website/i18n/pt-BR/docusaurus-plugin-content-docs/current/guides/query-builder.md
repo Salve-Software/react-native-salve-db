@@ -44,12 +44,14 @@ db.transaction((tx) => {
 ## Select
 
 ```ts
-interface ISelectQueryBuilder<TSchema> {
+interface ISelectQueryBuilder<TSchema, TRow = InferSelectModel<TSchema>> {
+  columns<K extends keyof InferSelectModel<TSchema>>(columns: readonly K[]): ISelectQueryBuilder<TSchema, Pick<InferSelectModel<TSchema>, K>>;
   where(condition: Condition): this;
   orderBy(column: keyof InferSelectModel<TSchema>, direction?: "asc" | "desc"): this;
   limit(n: number): this;
   offset(n: number): this;
-  execute(): InferSelectModel<TSchema>[];
+  toSQL(): { sql: string; params: SqlValue[] };
+  execute(): TRow[];
 }
 ```
 
@@ -65,6 +67,31 @@ const activeUsers = Database
 Todo `select` (e `count`) exclui automaticamente linhas com soft delete — o builder adiciona um AND
 com `"deletedAt" IS NULL` à cláusula `WHERE`; veja
 [Schemas](../guides/schemas.md#a-coluna-injetada-deletedat-e-soft-deletes).
+
+`toSQL()` executa a mesma validação de `execute()` e retorna o SQL e os parâmetros sem tocar no
+banco de dados — útil para inspecionar no que uma query é compilada.
+
+### Lendo só algumas colunas
+
+Sem `columns()`, um select lê todas as colunas da tabela. Em uma tabela larga, ou com colunas
+grandes de texto ou blob, a maior parte disso é trabalho à toa: cada valor é lido pelo SQLite,
+copiado, levado até o JavaScript e colocado no objeto da linha. `columns()` lê só o que você
+lista, e as linhas ficam tipadas apenas com essas colunas:
+
+```ts
+const names = Database
+  .select(UserSchema)
+  .columns(['id', 'name'])
+  .orderBy('name')
+  .limit(50)
+  .execute();
+// names: { id: number; name: string }[]
+```
+
+`where()` e `orderBy()` continuam podendo usar colunas que você não lê. Funciona do mesmo jeito
+dentro de `useQuery` e `useInfiniteQuery`, cujo `data` também fica mais estreito; um
+`useInfiniteQuery` ordenado lê também a chave primária e a coluna ordenada, das quais ele precisa
+para encontrar a próxima página.
 
 ### O limite obrigatório de `.limit()`
 

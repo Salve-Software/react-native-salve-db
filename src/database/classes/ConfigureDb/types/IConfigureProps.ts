@@ -24,6 +24,17 @@ export interface IConfigureProps {
    */
   syncOnAppOpen?: boolean;
   /**
+   * Minimum time, in milliseconds, between two refreshes of the live queries
+   * (`useQuery`, `useInfiniteQuery`) that a write triggers. The first write
+   * refreshes them right away; the writes that land within the following
+   * window are folded into one refresh at its end, so a burst of small
+   * transactions doesn't re-run every query once per transaction. Raise it
+   * when background work commits many transactions in a row; `0` refreshes
+   * after every write.
+   * @default 16
+   */
+  liveQueryThrottleMs?: number;
+  /**
    * Enables the native background sync job (WorkManager on Android,
    * BGTaskScheduler on iOS) — a single global job, not one per schema, that
    * wakes the Sync Orchestrator without starting the JS engine. Omit to

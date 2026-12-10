@@ -111,3 +111,54 @@ describe('Performance — bulk writes and indexed reads on a real device', () =>
     expect(indexed).toHaveLength(500);
   });
 });
+
+describe('Performance — reading part of a wide row', () => {
+  const COLUMN_COUNT = 70;
+  const ROW_COUNT = 500;
+  const RUNS = 20;
+
+  it(`selecting 3 of ${COLUMN_COUNT} columns of ${ROW_COUNT} rows costs less than selecting all of them`, async () => {
+    Database.configure({ name: uniqueName('e2e_bench_projection') });
+
+    const columns: AnySchema['columns'] = { id: { type: 'integer' } };
+    for (let i = 1; i < COLUMN_COUNT; i++) {
+      columns[`c${i}`] = i % 10 === 0 ? { type: 'boolean' } : i % 2 === 0 ? { type: 'integer' } : { type: 'text' };
+    }
+    const schema: AnySchema = { name: uniqueName('bench_wide'), version: 1, primaryKey: 'id', columns };
+    await Database.register({ schema });
+
+    Database.transaction((tx) => {
+      for (let id = 0; id < ROW_COUNT; id++) {
+        const values: Record<string, string | number | boolean> = { id };
+        for (let i = 1; i < COLUMN_COUNT; i++) {
+          values[`c${i}`] = i % 10 === 0 ? id % 2 === 0 : i % 2 === 0 ? id * i : `row ${id}, column ${i}, some text to carry around`;
+        }
+        tx.insert(schema).values(values).execute();
+      }
+    });
+
+    const time = (read: () => unknown[]) => {
+      const start = Date.now();
+      let rows: unknown[] = [];
+      for (let run = 0; run < RUNS; run++) rows = read();
+      return { rows, elapsedMs: Date.now() - start };
+    };
+
+    const all = time(() => Database.select(schema).orderBy('id', 'asc').limit(ROW_COUNT).execute());
+    const projected = time(() => Database.select(schema).columns(['id', 'c1', 'c10']).orderBy('id', 'asc').limit(ROW_COUNT).execute());
+
+    console.log(
+      `[benchmark] ${RUNS} reads of ${ROW_COUNT} rows: all ${COLUMN_COUNT} columns ${all.elapsedMs}ms ` +
+      `(${(all.elapsedMs / RUNS).toFixed(1)}ms each) vs 3 columns ${projected.elapsedMs}ms (${(projected.elapsedMs / RUNS).toFixed(1)}ms each)`
+    );
+
+    expect(all.rows).toHaveLength(ROW_COUNT);
+    expect(Object.keys(all.rows[0] as object)).toHaveLength(COLUMN_COUNT + 1); // + deletedAt
+    expect(projected.rows).toHaveLength(ROW_COUNT);
+    expect(projected.rows[1]).toEqual({ id: 1, c1: 'row 1, column 1, some text to carry around', c10: false });
+
+    // More than 20x fewer cells to read, copy and map: noise can't hide that.
+    expect(projected.elapsedMs).toBeLessThan(all.elapsedMs);
+  });
+});
+

@@ -4,10 +4,12 @@ import { registerAppOpenSync } from './library/registerAppOpenSync';
 import { mapCredentials } from './library/mapCredentials';
 import { registerSyncBridge } from '../../../sync';
 import { StudioAgent } from '../../../studio';
+import { DEFAULT_LIVE_QUERY_THROTTLE_MS } from './constants';
 
 export class ConfigureDb {
   private static _configured = false;
   private static _syncOnAppOpen = true;
+  private static _liveQueryThrottleMs = DEFAULT_LIVE_QUERY_THROTTLE_MS;
 
   private readonly _studioAgent: StudioAgent;
 
@@ -21,6 +23,12 @@ export class ConfigureDb {
     }
 
     const syncOnAppOpen = props.syncOnAppOpen ?? true;
+    const liveQueryThrottleMs = props.liveQueryThrottleMs ?? DEFAULT_LIVE_QUERY_THROTTLE_MS;
+    if (typeof liveQueryThrottleMs !== 'number' || !Number.isFinite(liveQueryThrottleMs) || liveQueryThrottleMs < 0) {
+      throw new Error(
+        `Database.configure: 'liveQueryThrottleMs' must be a non-negative number of milliseconds, got ${String(liveQueryThrottleMs)}`
+      );
+    }
 
     this._bridge.configure({
       name: props.name,
@@ -36,6 +44,7 @@ export class ConfigureDb {
 
     ConfigureDb._configured = true;
     ConfigureDb._syncOnAppOpen = syncOnAppOpen;
+    ConfigureDb._liveQueryThrottleMs = liveQueryThrottleMs;
     registerAppOpenSync(this._bridge, () => ConfigureDb._syncOnAppOpen);
     registerSyncBridge(this._bridge);
 
@@ -76,6 +85,11 @@ export class ConfigureDb {
 
   static isConfigured(): boolean {
     return ConfigureDb._configured;
+  }
+
+  /** The `liveQueryThrottleMs` of the last `configure()`, or its default before any. */
+  static liveQueryThrottleMs = (): number => {
+    return ConfigureDb._liveQueryThrottleMs;
   }
 
   private _assertConfigured(method: string): void {

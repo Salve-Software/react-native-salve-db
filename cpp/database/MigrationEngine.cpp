@@ -6,6 +6,7 @@
 #include "../sync/SyncDefinitionStore.hpp"
 #include "../sync/SyncCursorStore.hpp"
 
+#include <cctype>
 #include <sstream>
 #include <algorithm>
 #include <stdexcept>
@@ -196,16 +197,26 @@ std::string MigrationEngine::sqliteType(const std::string& colType) const {
 
 // ── Existing columns ──────────────────────────────────────────────────────────
 
-std::vector<std::string> MigrationEngine::existingColumns(const std::string& tableName) {
+std::vector<MigrationEngine::TableColumn> MigrationEngine::tableColumns(const std::string& tableName) {
   auto result = _db->execute("PRAGMA table_info(\"" + tableName + "\")", {});
-  std::vector<std::string> cols;
+  std::vector<TableColumn> cols;
+  cols.reserve(result.rows.size());
   for (auto& row : result.rows) {
     // PRAGMA table_info columns: cid, name, type, notnull, dflt_value, pk
-    if (row.size() > 1 && std::holds_alternative<std::string>(row[1])) {
-      cols.push_back(std::get<std::string>(row[1]));
-    }
+    if (row.size() < 6 || !std::holds_alternative<std::string>(row[1])) continue;
+    TableColumn col;
+    col.name = std::get<std::string>(row[1]);
+    if (std::holds_alternative<std::string>(row[2])) col.type = std::get<std::string>(row[2]);
+    if (std::holds_alternative<double>(row[5])) col.pkOrder = static_cast<int>(std::get<double>(row[5]));
+    cols.push_back(std::move(col));
   }
   return cols;
+}
+
+std::vector<std::string> MigrationEngine::existingColumns(const std::string& tableName) {
+  std::vector<std::string> names;
+  for (auto& col : tableColumns(tableName)) names.push_back(std::move(col.name));
+  return names;
 }
 
 bool MigrationEngine::tableExists(const std::string& tableName) {
@@ -235,8 +246,13 @@ void MigrationEngine::createTable(const SchemaDef& schema) {
 
   ddl << "\n);";
   _db->exec(ddl.str());
+}
 
-  // Indexes
+// ── CREATE INDEX ──────────────────────────────────────────────────────────────
+
+// Runs on every registration, not only on CREATE TABLE, so an index declared
+// in a later schema version also lands on the table that already exists.
+void MigrationEngine::createIndexes(const SchemaDef& schema) {
   for (auto& idx : schema.indexes) {
     std::ostringstream idxDdl;
     idxDdl << "CREATE " << (idx.unique ? "UNIQUE " : "") << "INDEX IF NOT EXISTS \""
@@ -250,15 +266,79 @@ void MigrationEngine::createTable(const SchemaDef& schema) {
   }
 }
 
+// ── Compatibility with the table already on disk ─────────────────────────────
+
+namespace {
+
+enum class Affinity { Integer, Text, Blob, Real, Numeric };
+
+// SQLite's own rule for deriving a column's affinity from its declared type.
+Affinity affinityOf(const std::string& declaredType) {
+  std::string t;
+  t.reserve(declaredType.size());
+  for (char c : declaredType) t += static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+
+  auto has = [&t](const char* needle) { return t.find(needle) != std::string::npos; };
+  if (has("INT")) return Affinity::Integer;
+  if (has("CHAR") || has("CLOB") || has("TEXT")) return Affinity::Text;
+  if (t.empty() || has("BLOB")) return Affinity::Blob;
+  if (has("REAL") || has("FLOA") || has("DOUB")) return Affinity::Real;
+  return Affinity::Numeric;
+}
+
+template <typename Column>
+const Column* findColumn(const std::vector<Column>& columns, const std::string& name) {
+  auto it = std::find_if(columns.begin(), columns.end(), [&](const Column& c) { return c.name == name; });
+  return it == columns.end() ? nullptr : &*it;
+}
+
+} // namespace
+
+void MigrationEngine::assertCompatible(const SchemaDef& schema, const std::vector<TableColumn>& existing) const {
+  std::vector<const TableColumn*> pk;
+  for (auto& col : existing) {
+    if (col.pkOrder > 0) pk.push_back(&col);
+  }
+  std::sort(pk.begin(), pk.end(), [](const TableColumn* a, const TableColumn* b) { return a->pkOrder < b->pkOrder; });
+
+  if (pk.size() != 1 || pk.front()->name != schema.primaryKey) {
+    std::string current = "no primary key";
+    if (!pk.empty()) {
+      current = "primary key ";
+      for (size_t i = 0; i < pk.size(); ++i) current += (i ? ", '" : "'") + pk[i]->name + "'";
+    }
+    throw std::runtime_error(
+      "registerSchema: table '" + schema.name + "' already exists with " + current +
+      ", but the schema declares primaryKey '" + schema.primaryKey +
+      "'. The primary key of an existing table can't be changed: keep the original primaryKey, "
+      "or drop the table before register() to have it recreated (its rows are lost)."
+    );
+  }
+
+  for (auto& [colName, col] : schema.columns) {
+    const TableColumn* current = findColumn(existing, colName);
+    if (current == nullptr) continue; // new column, added by migrateTable
+
+    std::string declared = sqliteType(col.type);
+    if (affinityOf(current->type) == affinityOf(declared)) continue;
+
+    throw std::runtime_error(
+      "registerSchema: column '" + colName + "' of table '" + schema.name + "' already exists as " +
+      (current->type.empty() ? std::string("an untyped column") : current->type) +
+      ", but the schema declares type '" + col.type + "' (" + declared +
+      "). The type of an existing column can't be changed: keep the original type, add a new column, "
+      "or drop the table before register() to have it recreated (its rows are lost)."
+    );
+  }
+}
+
 // ── ALTER TABLE ADD COLUMN (migration) ───────────────────────────────────────
 
-bool MigrationEngine::migrateTable(const SchemaDef& schema) {
-  auto existing = existingColumns(schema.name);
+bool MigrationEngine::migrateTable(const SchemaDef& schema, const std::vector<TableColumn>& existing) {
   bool added = false;
 
   for (auto& [colName, col] : schema.columns) {
-    bool found = std::find(existing.begin(), existing.end(), colName) != existing.end();
-    if (!found) {
+    if (findColumn(existing, colName) == nullptr) {
       added = true;
       std::ostringstream alter;
       alter << "ALTER TABLE \"" << schema.name << "\" ADD COLUMN \""
@@ -455,16 +535,18 @@ void MigrationEngine::registerSchema(const SchemaDef& schema) {
   int stored = storedVersion(schema.name);
   bool columnsChanged = false;
 
-  if (stored == 0 || !tableExists(schema.name)) {
+  if (!tableExists(schema.name)) {
     createTable(schema);
     columnsChanged = true;
-  } else if (schema.version > stored) {
-    columnsChanged = migrateTable(schema);
   } else {
-    // Even at same version, ensure reserved columns exist (for library upgrades).
-    columnsChanged = migrateTable(schema);
+    // Any version, even the same or none stored (reset() keeps the tables): reserved
+    // columns from a library upgrade still have to land.
+    auto existing = tableColumns(schema.name);
+    assertCompatible(schema, existing);
+    columnsChanged = migrateTable(schema, existing) || stored == 0;
   }
 
+  createIndexes(schema);
   createChangeNotificationTrigger(schema);
 
   if (schema.sync.enabled) {

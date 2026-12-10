@@ -37,15 +37,16 @@ SQL, or native background sync). Requires [`useDatabaseReady`](#usedatabaseready
 `register`. If `schema.sync?.enabled` is `true`, mounting also requests a read sync for that
 schema.
 
-`deps` is compared with a stable structural stringify — pass any primitive/array/object values
-your `queryFn` closure depends on (e.g. a filter value), the same way you would a `useEffect` deps
-array.
+The result is cached by the compiled query (its SQL text and parameters) plus `deps`, so two
+components share a result only when they run the same query. A value your `queryFn` closure uses
+in `where`/`limit`/`offset` (e.g. a filter value) is part of the query and doesn't have to be
+listed. `deps` is optional and compared with a stable structural stringify; use it for an input
+that must re-run the query without changing its SQL or parameters.
 
 ```ts
 const { data, isLoading, error } = useQuery({
   schema: UserSchema,
   queryFn: (q) => q.where(eq('active', true)).orderBy('createdAt', 'desc'),
-  deps: [],
 });
 ```
 
@@ -66,7 +67,7 @@ interface IUseInfiniteQueryProps<TSchema> {
 }
 
 interface IUseInfiniteQueryResult<TRow> {
-  /** All loaded pages flattened into a single array, in fetch order. */
+  /** Every loaded row, in query order. */
   data: TRow[] | null;
   error: unknown;
   /** True until the first page has loaded. */
@@ -78,10 +79,14 @@ interface IUseInfiniteQueryResult<TRow> {
 ```
 
 Paginated variant of `useQuery`: loads `pageSize` rows at a time via `fetchNextPage()`,
-accumulating pages into `data`. `pageSize` must be a positive integer or the hook throws. Kept live
-the same way `useQuery` is — any write to `schema`'s table (from any source) resets back to page 0
-and refetches, so pagination state never drifts from what's on disk. Not meant for
-scroll-preserving "insert at the top" feeds — a write always restarts from page 0.
+accumulating them into `data`. `pageSize` must be a positive integer or the hook throws. Kept live
+the same way `useQuery` is — a write to `schema`'s table (from any source) reads the loaded rows
+again, in place: the pages already loaded stay loaded, and a row that did not change keeps its
+object. The pagination restarts from the first page when the query itself (or `deps`) changes.
+
+With an `orderBy`, the next page is read from the last loaded row on (keyset pagination, ties
+ordered by primary key), so deep pages stay as fast as the first; without one, pages are read with
+`OFFSET`.
 
 ```ts
 const { data, hasNextPage, fetchNextPage, isLoading } = useInfiniteQuery({

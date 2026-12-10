@@ -231,9 +231,8 @@ function UserList() {
     // queryFn receives a `select` builder already scoped to UserSchema — apply
     // where/orderBy/limit/offset directly on it, don't call `.select()` again.
     queryFn: (q) => q.where(eq('name', search)).orderBy('updatedAt', 'desc').limit(50),
-    deps: [search],
   });
-  // re-runs automatically on any write to `users`, from any source
+  // re-runs automatically on any write to `users`, from any source, and when `search` changes
 }
 
 function UserFeed() {

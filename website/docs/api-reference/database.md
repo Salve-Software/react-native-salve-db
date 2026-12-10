@@ -25,6 +25,7 @@ interface IConfigureProps {
   credentials?: ICredentialsDefinition; // OAuth2 only in the MVP
   walMode?: boolean;       // default true
   syncOnAppOpen?: boolean; // default true
+  liveQueryThrottleMs?: number; // default 16
   background?: {
     minimumInterval: number;
     requiresNetwork?: boolean;
@@ -32,6 +33,13 @@ interface IConfigureProps {
   };
 }
 ```
+
+`liveQueryThrottleMs` is the minimum time between two refreshes of the live queries
+([`useQuery`](./hooks.md#usequery), [`useInfiniteQuery`](./hooks.md#useinfinitequery)) that a
+write triggers. The first write refreshes them right away; the writes that land within the
+following window are folded into one refresh at its end, so a burst of small transactions
+doesn't re-run every query once per transaction. Raise it when background work commits many
+transactions in a row; `0` refreshes after every write. Throws if it isn't a non-negative number.
 
 ```ts
 Database.configure({

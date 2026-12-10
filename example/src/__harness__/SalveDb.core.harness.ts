@@ -115,6 +115,49 @@ describe('CRUD round-trip + boolean coercion', () => {
   });
 });
 
+describe('columns() — reading part of a row', () => {
+  it('returns only the listed columns, with booleans still coerced', async () => {
+    Database.configure({ name: uniqueName('e2e_projection') });
+
+    const schema = {
+      name: 'accounts',
+      version: 1,
+      primaryKey: 'id',
+      columns: {
+        id: { type: 'integer' },
+        name: { type: 'text' },
+        notes: { type: 'text', nullable: true },
+        active: { type: 'boolean' },
+      },
+    } satisfies AnySchema;
+    await Database.register({ schema });
+
+    Database.insert(schema).values({ id: 1, name: 'Ana', notes: 'a long note', active: true }).execute();
+    Database.insert(schema).values({ id: 2, name: 'Bruno', active: false }).execute();
+
+    const rows = Database.select(schema).columns(['id', 'active']).orderBy('id', 'asc').limit(10).execute();
+
+    expect(rows).toEqual([{ id: 1, active: true }, { id: 2, active: false }]);
+    expect(Object.keys(rows[0] ?? {})).toEqual(['id', 'active']);
+  });
+
+  it('rejects a column the schema does not have', async () => {
+    Database.configure({ name: uniqueName('e2e_projection_unknown') });
+
+    const schema: AnySchema = {
+      name: 'accounts',
+      version: 1,
+      primaryKey: 'id',
+      columns: { id: { type: 'integer' } },
+    };
+    await Database.register({ schema });
+
+    expect(() => Database.select(schema).columns(['id', 'nope']).limit(1).execute()).toThrow(
+      'columns(): "nope" is not a column of schema "accounts".'
+    );
+  });
+});
+
 describe('Index and limit guards against a real registered schema', () => {
   it('where() on a non-indexed column throws', async () => {
     Database.configure({ name: uniqueName('e2e_guards_index') });

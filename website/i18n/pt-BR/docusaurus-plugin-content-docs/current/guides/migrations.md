@@ -24,6 +24,11 @@ vez que esse schema é registrado:
   pode ter adicionado em um release posterior, então atualizar a versão do pacote é seguro mesmo
   sem incrementar a versão do seu próprio schema.
 
+Em todo registro, qualquer que seja a versão, o motor também cria os [índices](./schemas.md)
+declarados que a tabela ainda não tem (`CREATE INDEX IF NOT EXISTS`). Assim, um índice adicionado
+em uma versão posterior chega à tabela que já existe. Um índice que você deixa de declarar
+permanece na tabela.
+
 ## Apenas `ADD COLUMN` — sem `DROP`/`RENAME`
 
 O motor só adiciona colunas. Ele nunca remove uma coluna, renomeia uma coluna, ou muda o tipo de
@@ -36,6 +41,30 @@ uma coluna. Isso é intencional, não uma funcionalidade em falta:
 
 Se você precisar remover ou renomear um campo, adicione a nova coluna, migre os dados no código da
 aplicação, e pare de ler a coluna antiga — não conte com o motor de migração para removê-la.
+
+## Mudando a chave primária ou o tipo de uma coluna
+
+Nenhuma das duas mudanças pode ser feita com `ADD COLUMN`, então `Database.register()` rejeita
+quando o schema declarado diverge da tabela que já existe:
+
+- a `primaryKey` declarada não é a chave primária da tabela — o erro cita a tabela e as duas
+  chaves;
+- uma coluna declarada já existe com outra classe de armazenamento (`TEXT`, `INTEGER`, `REAL` ou
+  `BLOB`) — o erro cita a coluna e os dois tipos. `integer`, `boolean` e `datetime` são todos
+  armazenados como `INTEGER`, então um pode substituir o outro.
+
+Nada da versão rejeitada é aplicado: a tabela, suas linhas e a versão armazenada continuam como
+estavam. Para adotar a nova definição, apague a tabela antes de chamar `register()`, e o motor a
+cria de novo a partir do schema declarado:
+
+```ts
+Database.execute('DROP TABLE IF EXISTS "links"');
+await Database.register({ schema: LinkSchema });
+```
+
+As linhas são perdidas, então isso só serve para uma tabela que você consegue preencher de novo,
+como um cache de dados do servidor. Em um schema com `sync.enabled`, apagar a tabela não reinicia
+o estado de sincronização dela (fila, metadados e cursor de pull).
 
 ## Incrementando a versão de um schema
 

@@ -44,12 +44,14 @@ db.transaction((tx) => {
 ## Select
 
 ```ts
-interface ISelectQueryBuilder<TSchema> {
+interface ISelectQueryBuilder<TSchema, TRow = InferSelectModel<TSchema>> {
+  columns<K extends keyof InferSelectModel<TSchema>>(columns: readonly K[]): ISelectQueryBuilder<TSchema, Pick<InferSelectModel<TSchema>, K>>;
   where(condition: Condition): this;
   orderBy(column: keyof InferSelectModel<TSchema>, direction?: "asc" | "desc"): this;
   limit(n: number): this;
   offset(n: number): this;
-  execute(): InferSelectModel<TSchema>[];
+  toSQL(): { sql: string; params: SqlValue[] };
+  execute(): TRow[];
 }
 ```
 
@@ -64,6 +66,30 @@ const activeUsers = Database
 
 Every `select` (and `count`) automatically excludes soft-deleted rows — the builder ANDs
 `"deletedAt" IS NULL` onto the `WHERE` clause; see [Schemas](../guides/schemas.md#the-injected-deletedat-column-and-soft-deletes).
+
+`toSQL()` runs the same validation as `execute()` and returns the SQL text and its parameters
+without touching the database — handy to inspect what a query compiles to.
+
+### Reading only some columns
+
+Without `columns()`, a select reads every column of the table. On a wide table, or one with
+large text or blob columns, most of that is work for nothing: each value is read by SQLite,
+copied, carried across to JavaScript and put on the row object. `columns()` reads only what you
+list, and the rows are typed as only those columns:
+
+```ts
+const names = Database
+  .select(UserSchema)
+  .columns(['id', 'name'])
+  .orderBy('name')
+  .limit(50)
+  .execute();
+// names: { id: number; name: string }[]
+```
+
+`where()` and `orderBy()` can still use columns you don't read. It works the same inside
+`useQuery` and `useInfiniteQuery`, whose `data` is narrowed too; an ordered `useInfiniteQuery`
+also reads the primary key and the ordered column, which it needs to find the next page.
 
 ### The mandatory `.limit()` cap
 

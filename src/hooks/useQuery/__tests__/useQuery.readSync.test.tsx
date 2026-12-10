@@ -19,7 +19,7 @@ jest.mock('../../../database', () => {
 
 const mockCache = {
   getOrCreateEntry: jest.fn(),
-  subscribeToEntry: jest.fn((_props: { key: string, listener: () => void }) => () => {}),
+  subscribeToEntry: jest.fn((_props: { key: string, tables: string[], queryFn: () => unknown[], listener: () => void }) => () => {}),
   getSnapshot: jest.fn(),
 };
 

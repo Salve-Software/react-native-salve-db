@@ -4,3 +4,4 @@ export type * from './ISelectQueryBuilder';
 export type * from './IInsertQueryBuilder';
 export type * from './IUpdateQueryBuilder';
 export type * from './IDeleteQueryBuilder';
+export type * from './ICompiledQuery';

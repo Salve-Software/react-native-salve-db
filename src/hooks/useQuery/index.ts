@@ -1,22 +1,52 @@
 import type { AnySchema } from '../../types';
 import type { IUseQueryProps, IUseQueryResult } from './types';
 import type { InferSelectModel } from '../../database/classes/QueryDb/classes/SelectQueryBuilder/types';
-import { useCallback, useEffect, useRef, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useSyncExternalStore } from 'react';
 import { Database } from '../../database';
 import { queryCache } from '../../cache';
 import { requestReadSync } from '../../sync';
 import { useDatabaseReady } from '../useDatabaseReady';
-import { stableStringify } from './library/stableStringify';
+import { queryKey, stableStringify } from './library';
 
 export type { IUseQueryProps, IUseQueryResult } from './types';
+
+type CompiledQuery<TRow> =
+  | { key: string, run: () => TRow[], error: null }
+  | { key: null, run: null, error: unknown };
+
+const NOT_COMPILED: CompiledQuery<never> = { key: null, run: null, error: null };
+
+/** Builds the query and its cache key without running it, so it is cheap enough for every render. */
+const compile = <TSchema extends AnySchema, TRow>(
+  schema: TSchema,
+  queryFn: IUseQueryProps<TSchema, TRow>['queryFn'],
+  depsKey: string,
+): CompiledQuery<TRow> => {
+  try {
+    const query = queryFn(Database.select(schema));
+    const { sql, params } = query.toSQL();
+    return { key: queryKey(sql, params, depsKey), run: () => query.execute(), error: null };
+  } catch (error) {
+    return { key: null, run: null, error };
+  }
+}
 
 /**
  * Runs a `select` query against `schema`, cached and kept live: it
  * automatically re-runs and re-renders whenever a write touches `schema`'s
  * table, no matter the source (this hook, another screen, or native
  * background sync).
+ *
+ * The cache entry is keyed by the compiled query (SQL and parameters), so two
+ * components only share a result when they run the same query.
+ *
+ * A write that leaves the result as it was doesn't re-render, and `data` then
+ * keeps its identity. When the result does change, the rows that didn't keep
+ * their objects, so a memoized list item only re-renders for its own row.
  */
-export const useQuery = <TSchema extends AnySchema>(props: IUseQueryProps<TSchema>): IUseQueryResult<InferSelectModel<TSchema>> => {
+export const useQuery = <TSchema extends AnySchema, TRow = InferSelectModel<TSchema>>(
+  props: IUseQueryProps<TSchema, TRow>,
+): IUseQueryResult<TRow> => {
   const {
     schema,
     queryFn,
@@ -24,26 +54,33 @@ export const useQuery = <TSchema extends AnySchema>(props: IUseQueryProps<TSchem
   } = props;
 
   const { isReady, isLoading: dbLoading, error: dbError } = useDatabaseReady();
-  const key = `${schema.name}:${stableStringify(deps)}`;
+  const table = schema.name;
+  const depsKey = stableStringify(deps);
 
-  const latest = useRef({ schema, queryFn });
-  latest.current = { schema, queryFn };
+  const compiled = isReady ? compile(schema, queryFn, depsKey) : NOT_COMPILED;
+  const { key } = compiled;
 
-  const run = useCallback(() => {
-    const { schema, queryFn } = latest.current;
-    return queryFn(Database.select(schema)).execute();
-  }, []);
+  // Every query that compiles to `key` is the same query, so the first one seen can serve the key for good.
+  const run = useMemo(() => compiled.run, [key]);
 
-  if (isReady) {
-    queryCache.getOrCreateEntry({ key, tables: [schema.name], queryFn: run });
+  // Lets the cache hand back the same object for a row that a re-run left unchanged.
+  const { primaryKey } = schema;
+  const rowKey = useCallback((row: TRow) => {
+    return (row as Record<string, unknown>)[primaryKey as string];
+  }, [primaryKey]);
+
+  // Reading during render keeps the rows available on the first render; the cache drops the entry if no subscriber follows.
+  if (key !== null && run !== null) {
+    queryCache.getOrCreateEntry({ key, tables: [table], queryFn: run, rowKey });
   }
 
   const subscribe = useCallback((onStoreChange: () => void) => {
-    return queryCache.subscribeToEntry({ key, listener: onStoreChange });
-  }, [key, isReady]);
+    if (key === null || run === null) return () => { };
+    return queryCache.subscribeToEntry({ key, tables: [table], queryFn: run, rowKey, listener: onStoreChange });
+  }, [key, run, rowKey, table]);
 
   const getSnapshot = useCallback(() => {
-    return queryCache.getSnapshot(key);
+    return key === null ? undefined : queryCache.getSnapshot(key);
   }, [key]);
 
   const entry = useSyncExternalStore(subscribe, getSnapshot);
@@ -52,12 +89,12 @@ export const useQuery = <TSchema extends AnySchema>(props: IUseQueryProps<TSchem
 
   useEffect(() => {
     if (!isReady || !isSyncEnabled) return;
-    requestReadSync(schema.name);
-  }, [isReady, isSyncEnabled, schema.name, key]);
+    requestReadSync(table);
+  }, [isReady, isSyncEnabled, table, key]);
 
   return {
-    data: (entry?.data as InferSelectModel<TSchema>[] | null) ?? null,
-    error: dbError ?? entry?.error ?? null,
-    isLoading: dbLoading || (isReady && entry === undefined),
+    data: (entry?.data as TRow[] | null) ?? null,
+    error: dbError ?? compiled.error ?? entry?.error ?? null,
+    isLoading: dbLoading || (key !== null && entry === undefined),
   };
 }
