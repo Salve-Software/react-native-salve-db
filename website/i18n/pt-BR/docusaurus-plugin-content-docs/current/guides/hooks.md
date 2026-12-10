@@ -113,15 +113,25 @@ Mesma semântica de tabela ao vivo do `useQuery`, mais paginação:
   você mesmo, o hook gerencia a paginação e repassa `pageSize` internamente.
 - `fetchNextPage()` carrega a próxima página e a acrescenta a `data` (é um
   no-op quando `hasNextPage` já é `false`).
-- `data` é o conjunto de todas as páginas carregadas achatado em um único
-  array, na ordem em que foram buscadas.
+- `data` é o conjunto de todas as linhas carregadas, na ordem da query.
 
-**Qualquer escrita na tabela de `schema` reinicia a paginação de volta para a
-página 0** e busca novamente desde o início — este hook não é um feed que
-preserva o scroll ao "inserir no topo". Um pull de sincronização em segundo
-plano chegando no meio do scroll, ou outra tela inserindo uma linha, colapsa
-as páginas acumuladas e recomeça, trocando a posição do scroll por
-consistência garantida em disco.
+**Uma escrita na tabela de `schema` mantém as páginas que você carregou.** O
+hook lê de novo as linhas carregadas, no mesmo lugar: um pull de sincronização
+em segundo plano chegando no meio do scroll, ou outra tela alterando uma
+linha, atualiza a lista sem colapsá-la de volta para a primeira página. Como
+no `useQuery`, uma escrita que não muda nenhuma das linhas carregadas não
+re-renderiza, e uma linha que não mudou mantém seu objeto, então um item de
+lista memoizado só re-renderiza para a própria linha. Uma linha inserida antes
+das carregadas entra na janela, que mantém seu tamanho.
+
+**Dê um `orderBy` à query.** A próxima página passa a ser lida a partir da
+última linha carregada (paginação por keyset), então a página 50 custa o mesmo
+que a página 2 e uma linha inserida no meio tempo não a desloca; linhas que
+empatam na coluna ordenada são ordenadas pela chave primária. Sem `orderBy` o
+hook recorre ao `OFFSET`, que fica mais lento quanto mais fundo a lista vai.
+
+`deps` é opcional, como no `useQuery`: a paginação já recomeça quando a
+própria query muda, por exemplo um valor de filtro usado no `where`.
 
 ```tsx
 import { useInfiniteQuery } from '@salve-software/react-native-salve-db';

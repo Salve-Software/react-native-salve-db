@@ -104,13 +104,24 @@ Same live-table semantics as `useQuery`, plus pagination:
   yourself, the hook manages paging and forwards `pageSize` internally.
 - `fetchNextPage()` loads the next page and appends it to `data` (a no-op once
   `hasNextPage` is `false`).
-- `data` is every loaded page flattened into a single array, in fetch order.
+- `data` is every loaded row, in query order.
 
-**Any write to `schema`'s table resets pagination back to page 0** and
-refetches from the start — this hook is not a scroll-preserving "insert at
-the top" feed. A background sync pull landing mid-scroll, or another screen
-inserting a row, collapses accumulated pages and starts over, trading scroll
-position for guaranteed on-disk consistency.
+**A write to `schema`'s table keeps the pages you loaded.** The hook reads the
+loaded rows again, in place: a background sync pull landing mid-scroll, or
+another screen changing a row, updates the list without collapsing it back to
+the first page. As in `useQuery`, a write that changes none of the loaded rows
+doesn't re-render, and a row that did not change keeps its object, so a
+memoized list item only re-renders for its own row. A row inserted ahead of
+the loaded ones moves into the window, which keeps its size.
+
+**Give the query an `orderBy`.** The next page is then read from the last
+loaded row on (keyset pagination), so page 50 costs the same as page 2 and a
+row inserted meanwhile can't shift it; rows that tie on the ordered column are
+ordered by primary key. Without an `orderBy` the hook falls back to `OFFSET`,
+which gets slower the deeper the list goes.
+
+`deps` is optional, as in `useQuery`: the pagination already restarts when the
+query itself changes, e.g. a filter value used in `where`.
 
 ```tsx
 import { useInfiniteQuery } from '@salve-software/react-native-salve-db';

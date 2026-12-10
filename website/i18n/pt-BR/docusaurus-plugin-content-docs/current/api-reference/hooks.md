@@ -67,7 +67,7 @@ interface IUseInfiniteQueryProps<TSchema> {
 }
 
 interface IUseInfiniteQueryResult<TRow> {
-  /** Todas as páginas carregadas, achatadas em um único array, na ordem de busca. */
+  /** Todas as linhas carregadas, na ordem da query. */
   data: TRow[] | null;
   error: unknown;
   /** True até que a primeira página tenha carregado. */
@@ -79,11 +79,15 @@ interface IUseInfiniteQueryResult<TRow> {
 ```
 
 Variante paginada de `useQuery`: carrega `pageSize` linhas por vez via `fetchNextPage()`,
-acumulando páginas em `data`. `pageSize` deve ser um inteiro positivo, senão o hook lança um erro.
-Mantido ao vivo da mesma forma que `useQuery` — qualquer escrita na tabela de `schema` (de
-qualquer origem) reinicia para a página 0 e refaz a busca, de forma que o estado de paginação
-nunca diverge do que está em disco. Não é indicado para feeds que preservam o scroll com
-"inserir no topo" — uma escrita sempre reinicia a partir da página 0.
+acumulando-as em `data`. `pageSize` deve ser um inteiro positivo, senão o hook lança um erro.
+Mantido ao vivo da mesma forma que `useQuery` — uma escrita na tabela de `schema` (de qualquer
+origem) lê de novo as linhas carregadas, no mesmo lugar: as páginas já carregadas continuam
+carregadas, e uma linha que não mudou mantém seu objeto. A paginação recomeça da primeira página
+quando a própria query (ou `deps`) muda.
+
+Com um `orderBy`, a próxima página é lida a partir da última linha carregada (paginação por
+keyset, empates ordenados pela chave primária), então páginas profundas continuam tão rápidas
+quanto a primeira; sem ele, as páginas são lidas com `OFFSET`.
 
 ```ts
 const { data, hasNextPage, fetchNextPage, isLoading } = useInfiniteQuery({
