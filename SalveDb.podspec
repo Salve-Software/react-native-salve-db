@@ -16,8 +16,9 @@ Pod::Spec.new do |s|
   s.source_files = [
     # Implementation (Swift)
     "ios/**/*.{swift}",
-    # Autolinking/Registration + platform init (Objective-C++)
-    "ios/**/*.{m,mm}",
+    # Autolinking/Registration + platform init (Objective-C++), plus the headers
+    # listed in public_header_files below: a framework only ships headers that are sources.
+    "ios/**/*.{h,m,mm}",
     # Implementation (C++ objects)
     "cpp/**/*.{hpp,cpp}",
     # Vendored SQLite amalgamation (same source used on Android)
